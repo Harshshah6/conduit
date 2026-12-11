@@ -259,13 +259,13 @@ public struct QRPairingSheet: View {
                 }
                 .padding(.vertical, 16)
             } else if let uri = linkManager.activePairingURI,
-                      let qrImage = QRCodeRenderer.render(text: uri, size: 210) {
+                      let qrImage = QRCodeRenderer.render(text: uri, size: 240) {
                 HStack(alignment: .top, spacing: 24) {
                     Image(nsImage: qrImage)
                         .interpolation(.none)
                         .resizable()
-                        .frame(width: 210, height: 210)
-                        .padding(10)
+                        .frame(width: 240, height: 240)
+                        .padding(18)
                         .background(Color.white)
                         .cornerRadius(10)
 

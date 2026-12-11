@@ -1,10 +1,13 @@
 package com.conduit.app
 
-import android.util.Size
+import android.os.Handler
+import android.os.Looper
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.layout.Box
@@ -14,14 +17,15 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
 import com.google.zxing.MultiFormatReader
 import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
 
@@ -33,6 +37,7 @@ fun QRScannerPreview(
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     DisposableEffect(Unit) {
         onDispose { executor.shutdown() }
@@ -49,12 +54,23 @@ fun QRScannerPreview(
                     val preview = Preview.Builder().build().apply {
                         surfaceProvider = previewView.surfaceProvider
                     }
+                    val resolutionSelector = ResolutionSelector.Builder()
+                        .setResolutionStrategy(
+                            ResolutionStrategy(
+                                android.util.Size(1280, 720),
+                                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                            )
+                        )
+                        .build()
+
                     val analyzer = ImageAnalysis.Builder()
-                        .setTargetResolution(Size(1280, 720))
+                        .setResolutionSelector(resolutionSelector)
                         .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                         .build()
                         .apply {
-                            setAnalyzer(executor, ZXingQRAnalyzer(onQRCodeScanned))
+                            setAnalyzer(executor, ZXingQRAnalyzer { code ->
+                                mainHandler.post { onQRCodeScanned(code) }
+                            })
                         }
 
                     runCatching {
@@ -77,8 +93,14 @@ private class ZXingQRAnalyzer(
     private val onDecoded: (String) -> Unit
 ) : ImageAnalysis.Analyzer {
     private val reader = MultiFormatReader().apply {
-        setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+        setHints(
+            mapOf(
+                DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE),
+                DecodeHintType.TRY_HARDER to true
+            )
+        )
     }
+    @Volatile
     private var handled = false
 
     override fun analyze(image: ImageProxy) {
@@ -88,21 +110,51 @@ private class ZXingQRAnalyzer(
         }
         try {
             val plane = image.planes.firstOrNull() ?: return
+            val width = image.width
+            val height = image.height
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
             val buffer = plane.buffer
-            val data = ByteArray(buffer.remaining())
-            buffer.get(data)
+
+            // Copy Y plane cleanly row-by-row into a packed width*height array
+            // so ZXing never rejects frames where trailing rowStride padding is omitted.
+            val yBytes = ByteArray(width * height)
+            val rowBuffer = ByteArray(rowStride)
+            for (row in 0 until height) {
+                val remaining = buffer.remaining()
+                if (remaining <= 0) break
+                val toRead = minOf(rowStride, remaining)
+                buffer.get(rowBuffer, 0, toRead)
+                if (pixelStride == 1) {
+                    System.arraycopy(rowBuffer, 0, yBytes, row * width, minOf(width, toRead))
+                } else {
+                    for (col in 0 until width) {
+                        val srcIdx = col * pixelStride
+                        if (srcIdx < toRead) {
+                            yBytes[row * width + col] = rowBuffer[srcIdx]
+                        }
+                    }
+                }
+            }
+
             val source = PlanarYUVLuminanceSource(
-                data,
-                plane.rowStride,
-                image.height,
+                yBytes,
+                width,
+                height,
                 0,
                 0,
-                image.width,
-                image.height,
+                width,
+                height,
                 false
             )
-            val bitmap = BinaryBitmap(HybridBinarizer(source))
-            val result = reader.decodeWithState(bitmap)
+
+            val result = runCatching {
+                reader.decodeWithState(BinaryBitmap(HybridBinarizer(source)))
+            }.getOrElse {
+                reader.reset()
+                reader.decodeWithState(BinaryBitmap(GlobalHistogramBinarizer(source)))
+            }
+
             val text = result.text
             if (text.startsWith("conduit://pair")) {
                 handled = true

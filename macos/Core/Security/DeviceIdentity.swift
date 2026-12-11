@@ -66,6 +66,9 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
             return nil
         }
 
+        // Ensure keychain stays unlocked before every TLS handshake.
+        unlockAppKeychain(keychain)
+
         var secIdentity: SecIdentity?
         let status = SecIdentityCreateWithCertificate(keychain, secCert, &secIdentity)
         if status == errSecSuccess, let secIdentity {
@@ -127,14 +130,36 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
         }
 
         if let kc {
-            _ = pwData.withUnsafeBytes { raw in
-                SecKeychainUnlock(kc, UInt32(pwData.count), raw.baseAddress, true)
-            }
+            unlock(kc, passwordData: pwData)
+            disableKeychainTimeout(at: kcURL.path)
             cachedKeychain = kc
             return kc
         }
 
         throw NSError(domain: "ConduitIdentity", code: -1, userInfo: [NSLocalizedDescriptionKey: "Unable to open app Keychain"])
+    }
+
+    private func unlockAppKeychain(_ keychain: SecKeychain) {
+        let secretURL = storageDirectory.appendingPathComponent(".kc_secret")
+        if let pw = try? String(contentsOf: secretURL, encoding: .utf8), !pw.isEmpty {
+            unlock(keychain, passwordData: Data(pw.utf8))
+        }
+    }
+
+    private func unlock(_ keychain: SecKeychain, passwordData: Data) {
+        _ = passwordData.withUnsafeBytes { raw in
+            SecKeychainUnlock(keychain, UInt32(passwordData.count), raw.baseAddress, true)
+        }
+    }
+
+    private func disableKeychainTimeout(at path: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        proc.arguments = ["set-keychain-settings", path]
+        proc.standardOutput = Pipe()
+        proc.standardError = Pipe()
+        try? proc.run()
+        proc.waitUntilExit()
     }
 
     private func ensureKeyAndCertInAppKeychain(keychain: SecKeychain, identity: DeviceIdentity, label: String) {

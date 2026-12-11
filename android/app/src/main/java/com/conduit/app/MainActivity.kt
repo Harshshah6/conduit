@@ -181,6 +181,7 @@ fun ConduitRootScreen() {
                     onGoToDevices = { selectedTab = AndroidTab.Devices }
                 )
                 AndroidTab.Devices -> DevicesTab(
+                    linkState = linkState,
                     trustedMacs = trustedMacs,
                     discoveredMacs = discoveredMacs,
                     manualUri = manualUri,
@@ -308,6 +309,7 @@ private fun HomeTab(
 
 @Composable
 private fun DevicesTab(
+    linkState: AndroidLinkState,
     trustedMacs: List<TrustedMacDevice>,
     discoveredMacs: List<DiscoveredMacPeer>,
     manualUri: String,
@@ -331,6 +333,26 @@ private fun DevicesTab(
                     Spacer(Modifier.width(8.dp))
                     Text("Scan Mac QR Code")
                 }
+            }
+        }
+
+        item {
+            when (linkState) {
+                is AndroidLinkState.Connected -> Text(
+                    "Connected to ${linkState.macName} (${linkState.transport.name})",
+                    color = MaterialTheme.colorScheme.primary,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                is AndroidLinkState.Connecting -> Text(
+                    "Connecting to ${linkState.targetName}…",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                is AndroidLinkState.Error -> Text(
+                    "Connection error: ${linkState.message}",
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                else -> Unit
             }
         }
 

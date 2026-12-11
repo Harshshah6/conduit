@@ -308,6 +308,12 @@ class ConduitLinkService : Service() {
     private fun connectOutboundToMac(name: String, host: String, port: Int) {
         serviceScope.launch {
             ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Connecting(name))
+            if (trustedMacStore.allDevices().isEmpty()) {
+                ConduitLinkStateHolder.updateLinkState(
+                    AndroidLinkState.Error("No paired Macs yet. Scan the Mac's QR code first.")
+                )
+                return@launch
+            }
             runCatching {
                 val ctx = createMutualTLSContext()
                 val socket = ctx.socketFactory.createSocket() as SSLSocket
@@ -320,7 +326,9 @@ class ConduitLinkService : Service() {
                     transport = TransportKind.WIFI
                 )
             }.onFailure { err ->
-                ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Error(err.message ?: "Connection failed"))
+                ConduitLinkStateHolder.updateLinkState(
+                    AndroidLinkState.Error(err.message ?: "Connection failed")
+                )
             }
         }
     }
@@ -345,19 +353,22 @@ class ConduitLinkService : Service() {
             capabilities = listOf("files.chunked", "clipboard.v1", "notifications.v1"),
             featurePermissions = emptyMap()
         )
-        val helloFrame = ConduitCodec.encodeFrame(
-            ConduitEnvelope(type = ConduitMessageType.SESSION_HELLO, payload = hello),
-            streamId = 0u,
-            sequenceNo = 0u
-        )
-        output.write(helloFrame.encode())
-        output.flush()
-
         val decoder = ConduitFrameDecoder()
         val buffer = ByteArray(32_768)
         var seqOut = 1u
 
         try {
+            if (closeable is SSLSocket) {
+                closeable.startHandshake()
+            }
+            val helloFrame = ConduitCodec.encodeFrame(
+                ConduitEnvelope(type = ConduitMessageType.SESSION_HELLO, payload = hello),
+                streamId = 0u,
+                sequenceNo = 0u
+            )
+            output.write(helloFrame.encode())
+            output.flush()
+
             while (true) {
                 val read = input.read(buffer)
                 if (read <= 0) break
@@ -410,7 +421,6 @@ class ConduitLinkService : Service() {
                                     sendDeviceStatus(output, seqOut++)
                                 }
                                 ConduitMessageType.SESSION_UNPAIR -> {
-                                    // Mac removed trust; drop locally too.
                                     val current = ConduitLinkStateHolder.linkState.value
                                     if (current is AndroidLinkState.Connected) {
                                         trustedMacStore.remove(current.macDeviceId)
@@ -423,10 +433,20 @@ class ConduitLinkService : Service() {
                     }
                 }
             }
+        } catch (err: Exception) {
+            val message = err.message ?: "TLS session error"
+            ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Error(message))
         } finally {
             runCatching { closeable.close() }
-            ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Disconnected)
-            updateNotification("Disconnected — Tap to reconnect")
+            if (ConduitLinkStateHolder.linkState.value is AndroidLinkState.Connected) {
+                val port = tlsServerSocket?.localPort
+                if (port != null && tlsServerSocket?.isClosed == false) {
+                    ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Listening(port))
+                } else {
+                    ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Disconnected)
+                }
+                updateNotification("Disconnected — Tap to reconnect")
+            }
         }
     }
 

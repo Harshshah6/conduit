@@ -13,6 +13,12 @@ public struct SettingsView: View {
             Section("Local Mac Identity") {
                 LabeledContentCompat("Device Name", value: linkManager.localDeviceName)
                 LabeledContentCompat("Fingerprint", value: linkManager.localIdentity?.deviceId ?? "Initializing…")
+                LabeledContentCompat(
+                    "TLS SecIdentity",
+                    value: linkManager.localIdentity.flatMap { linkManager.identityStore.resolveSecIdentity(for: $0) } != nil
+                        ? "Ready (Keychain mTLS 1.3)"
+                        : "Missing"
+                )
                 LabeledContentCompat("LAN IPv4", value: NetworkAddressHelper.localIPv4Addresses().joined(separator: ", "))
             }
 

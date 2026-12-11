@@ -26,8 +26,8 @@ data class LocalDeviceIdentity(
 class DeviceIdentityManager(private val context: Context) {
     companion object {
         private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
-        private const val KEY_ALIAS = "conduit_device_identity_p256"
-        private const val CERT_FILE_NAME = "conduit_identity_cert.der"
+        private const val KEY_ALIAS = "conduit_device_identity_p256_v2"
+        private const val CERT_FILE_NAME = "conduit_identity_cert_v2.der"
     }
 
     @Synchronized
@@ -55,7 +55,12 @@ class DeviceIdentityManager(private val context: Context) {
             KeyProperties.PURPOSE_SIGN or KeyProperties.PURPOSE_VERIFY
         )
             .setAlgorithmParameterSpec(ECGenParameterSpec("secp256r1"))
-            .setDigests(KeyProperties.DIGEST_SHA256)
+            .setDigests(
+                KeyProperties.DIGEST_NONE,
+                KeyProperties.DIGEST_SHA256,
+                KeyProperties.DIGEST_SHA384,
+                KeyProperties.DIGEST_SHA512
+            )
             .build()
         kpg.initialize(spec)
         val kp = kpg.generateKeyPair()

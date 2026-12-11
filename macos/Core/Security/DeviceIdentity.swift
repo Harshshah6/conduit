@@ -36,11 +36,12 @@ public protocol DeviceIdentityStore: Sendable {
     func loadOrCreateIdentity(deviceName: String) throws -> DeviceIdentity
 }
 
-/// Production identity store backed by macOS Keychain (falls back to Application Support file only if Keychain entitlement is missing in unsigned CLI runs).
+/// Production identity store backed by macOS Keychain so `SecIdentity` is natively resolved by `Network.framework`.
 public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked Sendable {
-    private let service = "local.conduit.device-identity"
+    private let service = "local.conduit.device-identity.v2"
     private let account = "primary-p256-x963"
     private let certAccount = "primary-x509-der"
+    private let keyTag = Data("local.conduit.identity.key.v2".utf8)
     private let fallbackDirectory: URL
 
     public init(appSupportSubdirectory: String = "Conduit") {
@@ -55,10 +56,20 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
             return existing
         }
         if let fallback = try loadFromFallbackFile() {
+            ensureIdentityRegisteredInKeychain(fallback, label: deviceName)
             return fallback
         }
 
-        let newKey = P256.Signing.PrivateKey()
+        // Generate a permanent Keychain ECDSA P-256 key when possible so Keychain binds SecKey + SecCertificate into SecIdentity.
+        let newKey: P256.Signing.PrivateKey
+        if let permanentKey = generatePermanentKeychainP256Key(label: "Conduit Device Key (\(deviceName))"),
+           let x963 = SecKeyCopyExternalRepresentation(permanentKey, nil) as Data?,
+           let cryptoKey = try? P256.Signing.PrivateKey(x963Representation: x963) {
+            newKey = cryptoKey
+        } else {
+            newKey = P256.Signing.PrivateKey()
+        }
+
         let certDER = try X509CertificateBuilder.createSelfSignedCertificateDER(
             privateKey: newKey,
             commonName: "Conduit-\(X509CertificateBuilder.spkiFingerprintHex(for: newKey.publicKey).prefix(12))"
@@ -95,6 +106,28 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
         return nil
     }
 
+    private func generatePermanentKeychainP256Key(label: String) -> SecKey? {
+        // Clean any stale key with the same application tag first.
+        let deleteQuery: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrApplicationTag as String: keyTag
+        ]
+        SecItemDelete(deleteQuery as CFDictionary)
+
+        let attributes: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits as String: 256,
+            kSecPrivateKeyAttrs as String: [
+                kSecAttrIsPermanent as String: true,
+                kSecAttrApplicationTag as String: keyTag,
+                kSecAttrLabel as String: label,
+                kSecAttrIsExtractable as String: true
+            ]
+        ]
+        var error: Unmanaged<CFError>?
+        return SecKeyCreateRandomKey(attributes as CFDictionary, &error)
+    }
+
     private func loadFromKeychain() throws -> DeviceIdentity? {
         guard let keyData = readGenericPassword(account: account),
               let certData = readGenericPassword(account: certAccount),
@@ -115,26 +148,37 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
     }
 
     private func ensureIdentityRegisteredInKeychain(_ identity: DeviceIdentity, label: String) {
-        guard resolveSecIdentity(for: identity) == nil,
-              let secKey = identity.makeSecPrivateKey(),
-              let secCert = identity.makeSecCertificate() else {
+        if resolveSecIdentity(for: identity) != nil {
             return
         }
 
-        let keyAttrs: [String: Any] = [
-            kSecClass as String: kSecClassKey,
-            kSecValueRef as String: secKey,
-            kSecAttrLabel as String: "Conduit Device Key (\(label))",
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-        _ = SecItemAdd(keyAttrs as CFDictionary, nil)
+        // Ensure certificate is added to login Keychain with matching public key hash.
+        if let secCert = identity.makeSecCertificate() {
+            let certAttrs: [String: Any] = [
+                kSecClass as String: kSecClassCertificate,
+                kSecValueRef as String: secCert,
+                kSecAttrLabel as String: "Conduit Device Cert (\(label))"
+            ]
+            _ = SecItemAdd(certAttrs as CFDictionary, nil)
+        }
 
-        let certAttrs: [String: Any] = [
-            kSecClass as String: kSecClassCertificate,
-            kSecValueRef as String: secCert,
-            kSecAttrLabel as String: "Conduit Device Cert (\(label))"
-        ]
-        _ = SecItemAdd(certAttrs as CFDictionary, nil)
+        if resolveSecIdentity(for: identity) != nil {
+            return
+        }
+
+        // If the private key wasn't already permanent in Keychain, import it with matching application label (SHA-1 of X963 pubkey).
+        if let secKey = identity.makeSecPrivateKey() {
+            let pubHash = Data(Insecure.SHA1.hash(data: identity.privateKey.publicKey.x963Representation))
+            let keyAttrs: [String: Any] = [
+                kSecClass as String: kSecClassKey,
+                kSecValueRef as String: secKey,
+                kSecAttrApplicationTag as String: keyTag,
+                kSecAttrApplicationLabel as String: pubHash,
+                kSecAttrIsPermanent as String: true,
+                kSecAttrLabel as String: "Conduit Device Key (\(label))"
+            ]
+            _ = SecItemAdd(keyAttrs as CFDictionary, nil)
+        }
     }
 
     private func readGenericPassword(account: String) -> Data? {

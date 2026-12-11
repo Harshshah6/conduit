@@ -1,0 +1,88 @@
+package com.conduit.core.protocol
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
+import org.junit.Test
+
+class ConduitProtocolTest {
+    @Test
+    fun frameEncodeDecodeRoundtrip() {
+        val payload = "{\"hello\":\"world\"}".encodeToByteArray()
+        val frame = ConduitFrame(
+            frameType = ConduitFrameType.JSON_CONTROL,
+            streamId = 42u,
+            sequenceNo = 7u,
+            payload = payload
+        )
+        val encoded = frame.encode()
+        assertEquals(ConduitProtocolConstants.HEADER_SIZE + payload.size, encoded.size)
+        assertEquals(0x43.toByte(), encoded[0])
+        assertEquals(0x4E.toByte(), encoded[1])
+        assertEquals(0x01.toByte(), encoded[2])
+
+        val decoder = ConduitFrameDecoder()
+        decoder.append(encoded)
+        assertEquals(frame, decoder.nextFrame())
+        assertNull(decoder.nextFrame())
+    }
+
+    @Test
+    fun fragmentedStreamDecoding() {
+        val f1 = ConduitFrame(frameType = ConduitFrameType.HEARTBEAT, streamId = 0u, sequenceNo = 1u, payload = "PING".encodeToByteArray())
+        val f2 = ConduitFrame(frameType = ConduitFrameType.FILE_CHUNK, streamId = 5u, sequenceNo = 99u, payload = ByteArray(1024) { 0x5A })
+        val combined = f1.encode() + f2.encode()
+
+        val decoder = ConduitFrameDecoder()
+        val decoded = mutableListOf<ConduitFrame>()
+        var idx = 0
+        while (idx < combined.size) {
+            val end = minOf(combined.size, idx + 7)
+            decoder.append(combined, idx, end - idx)
+            while (true) {
+                val next = decoder.nextFrame() ?: break
+                decoded.add(next)
+            }
+            idx = end
+        }
+        assertEquals(listOf(f1, f2), decoded)
+    }
+
+    @Test
+    fun rejectsInvalidMagicAndOversizedPayload() {
+        assertThrows(ConduitFrameException.PayloadTooLarge::class.java) {
+            ConduitFrame(
+                frameType = ConduitFrameType.FILE_CHUNK,
+                streamId = 1u,
+                sequenceNo = 0u,
+                payload = ByteArray(ConduitProtocolConstants.MAX_PAYLOAD_LENGTH + 1)
+            )
+        }
+
+        val decoder = ConduitFrameDecoder()
+        decoder.append(byteArrayOf(0xDE.toByte(), 0xAD.toByte(), 0x01, 0x01) + ByteArray(12))
+        assertThrows(ConduitFrameException.InvalidMagic::class.java) {
+            decoder.nextFrame()
+        }
+    }
+
+    @Test
+    fun envelopeCodecRoundtrip() {
+        val hello = SessionHelloPayload(
+            deviceId = "abc123",
+            deviceName = "Pixel 9",
+            platform = "android",
+            osVersion = "15",
+            appVersion = "0.1.0",
+            transport = TransportKind.WIFI,
+            capabilities = listOf("files.chunked"),
+            featurePermissions = mapOf("notifications" to true)
+        )
+        val env = ConduitEnvelope(type = ConduitMessageType.SESSION_HELLO, payload = hello)
+        val frame = ConduitCodec.encodeFrame(env, streamId = 0u, sequenceNo = 1u)
+        val header = ConduitCodec.decodeHeader(frame.payload)
+        assertEquals(ConduitMessageType.SESSION_HELLO, header.type)
+        val decodedPayload = ConduitCodec.decodePayload<SessionHelloPayload>(header)
+        assertEquals(hello, decodedPayload)
+    }
+}

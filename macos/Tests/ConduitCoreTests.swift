@@ -1,0 +1,165 @@
+import CryptoKit
+import Foundation
+import Security
+import XCTest
+@testable import ConduitCore
+
+final class ConduitCoreTests: XCTestCase {
+    func testFrameEncodeDecodeRoundtrip() throws {
+        let payload = Data("{\"hello\":\"world\"}".utf8)
+        let frame = try ConduitFrame(
+            frameType: .jsonControl,
+            streamId: 42,
+            sequenceNo: 7,
+            payload: payload
+        )
+        let encoded = frame.encode()
+        XCTAssertEqual(encoded.count, ConduitProtocolConstants.headerSize + payload.count)
+        XCTAssertEqual(encoded[0], 0x43)
+        XCTAssertEqual(encoded[1], 0x4E)
+        XCTAssertEqual(encoded[2], 0x01)
+        XCTAssertEqual(encoded[3], ConduitFrameType.jsonControl.rawValue)
+
+        var decoder = ConduitFrameDecoder()
+        decoder.append(encoded)
+        let decoded = try decoder.nextFrame()
+        XCTAssertEqual(decoded, frame)
+        XCTAssertNil(try decoder.nextFrame())
+    }
+
+    func testFragmentedStreamDecoding() throws {
+        let f1 = try ConduitFrame(frameType: .heartbeat, streamId: 0, sequenceNo: 1, payload: Data("PING".utf8))
+        let f2 = try ConduitFrame(frameType: .fileChunk, streamId: 5, sequenceNo: 99, payload: Data(repeating: 0xAB, count: 1024))
+        let combined = f1.encode() + f2.encode()
+
+        var decoder = ConduitFrameDecoder()
+        var results: [ConduitFrame] = []
+        // Feed 7 bytes at a time to simulate fragmented reads
+        var idx = 0
+        while idx < combined.count {
+            let end = min(combined.count, idx + 7)
+            decoder.append(combined.subdata(in: idx..<end))
+            while let frame = try decoder.nextFrame() {
+                results.append(frame)
+            }
+            idx = end
+        }
+        XCTAssertEqual(results, [f1, f2])
+    }
+
+    func testRejectOversizedAndInvalidMagicFrames() throws {
+        let huge = Data(count: ConduitProtocolConstants.maxPayloadLength + 1)
+        XCTAssertThrowsError(try ConduitFrame(frameType: .fileChunk, streamId: 1, sequenceNo: 0, payload: huge))
+
+        var decoder = ConduitFrameDecoder()
+        decoder.append(Data([0xDE, 0xAD, 0x01, 0x01] + Array(repeating: 0, count: 12)))
+        XCTAssertThrowsError(try decoder.nextFrame())
+    }
+
+    func testEnvelopeCodecRoundtrip() throws {
+        let hello = SessionHelloPayload(
+            deviceId: "abc123",
+            deviceName: "Pixel 9",
+            platform: "android",
+            osVersion: "15",
+            appVersion: "1.0.0",
+            transport: .wifi,
+            capabilities: ["files.chunked"],
+            featurePermissions: ["notifications": true]
+        )
+        let env = ConduitEnvelope(type: ConduitMessageType.sessionHello, payload: hello)
+        let frame = try ConduitCodec.encodeFrame(env, streamId: 0, sequenceNo: 1)
+        let header = try ConduitCodec.decodeHeader(from: frame.payload)
+        XCTAssertEqual(header.type, ConduitMessageType.sessionHello)
+
+        let decoded = try ConduitCodec.decodeEnvelope(SessionHelloPayload.self, from: frame.payload)
+        XCTAssertEqual(decoded.payload, hello)
+        XCTAssertEqual(decoded.id, env.id)
+    }
+
+    func testX509CertificateAndPairingSASParity() throws {
+        let macIdentity = try EphemeralDeviceIdentityStore().loadOrCreateIdentity(deviceName: "Test Mac")
+        let androidIdentity = try EphemeralDeviceIdentityStore().loadOrCreateIdentity(deviceName: "Test Android")
+
+        let macCert = try XCTUnwrap(macIdentity.makeSecCertificate())
+        XCTAssertEqual(X509CertificateBuilder.spkiFingerprintHex(for: macCert), macIdentity.deviceId)
+
+        let pairing = EphemeralPairingSession(
+            macIdentity: macIdentity,
+            endpoints: ["192.168.1.10:55555"],
+            ttlSeconds: 90
+        )
+        let uri = pairing.invitation.toURI()
+        let parsed = try PairingInvitation.parse(uri: uri)
+        XCTAssertEqual(parsed, pairing.invitation)
+
+        // Simulate Android side scanning QR and generating PairRequestPayload
+        let androidEph = Curve25519.KeyAgreement.PrivateKey()
+        let macEphPub = try Curve25519.KeyAgreement.PublicKey(
+            rawRepresentation: XCTUnwrap(Data(base64Encoded: parsed.ephemeralPublicKeyBase64))
+        )
+        let nonce = try XCTUnwrap(Data(base64Encoded: parsed.nonceBase64))
+        let transcript = nonce + macEphPub.rawRepresentation + androidEph.publicKey.rawRepresentation
+        let sig = try androidIdentity.privateKey.signature(for: transcript)
+
+        let req = PairRequestPayload(
+            deviceId: androidIdentity.deviceId,
+            deviceName: "Pixel 9 Pro",
+            platform: "android",
+            osVersion: "15",
+            certificateDerBase64: androidIdentity.certificateDER.base64EncodedString(),
+            ephemeralPublicKeyBase64: androidEph.publicKey.rawRepresentation.base64EncodedString(),
+            nonceBase64: parsed.nonceBase64,
+            signatureBase64: sig.derRepresentation.base64EncodedString()
+        )
+
+        let (macSAS, certDER) = try pairing.verifyAndDeriveSAS(request: req)
+        XCTAssertEqual(certDER, androidIdentity.certificateDER)
+
+        let androidShared = try androidEph.sharedSecretFromKeyAgreement(with: macEphPub)
+        let androidSAS = EphemeralPairingSession.deriveSixDigitSAS(sharedSecret: androidShared, nonce: nonce)
+        XCTAssertEqual(macSAS, androidSAS)
+        XCTAssertEqual(macSAS.count, 6)
+
+        // Replay must be rejected
+        XCTAssertThrowsError(try pairing.verifyAndDeriveSAS(request: req))
+    }
+
+    func testTrustedDeviceStorePersistence() throws {
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let storeURL = tempDir.appendingPathComponent("trusted.json")
+        let store1 = TrustedDeviceStore(storageURL: storeURL)
+        let device = TrustedDevice(
+            deviceId: "deadbeef",
+            displayName: "Pixel 9",
+            platform: "android",
+            osVersion: "15",
+            certificateDerBase64: "AAAA"
+        )
+        store1.save(device)
+
+        let store2 = TrustedDeviceStore(storageURL: storeURL)
+        XCTAssertTrue(store2.isTrusted(deviceId: "deadbeef"))
+        XCTAssertEqual(store2.allDevices().first?.displayName, "Pixel 9")
+        store2.remove(deviceId: "deadbeef")
+        XCTAssertFalse(store2.isTrusted(deviceId: "deadbeef"))
+    }
+
+    func testADBDevicesParser() {
+        let sample = """
+        List of devices attached
+        43041FDJH00123         device usb:1-1 product:komodo model:Pixel_9_Pro device:komodo transport_id:2
+        192.168.1.55:5555      unauthorized transport_id:4
+        emulator-5554          offline
+        """
+        let parsed = ADBBridge.parseDevicesOutput(sample)
+        XCTAssertEqual(parsed.count, 3)
+        XCTAssertEqual(parsed[0].serial, "43041FDJH00123")
+        XCTAssertEqual(parsed[0].state, .device)
+        XCTAssertEqual(parsed[0].model, "Pixel 9 Pro")
+        XCTAssertEqual(parsed[1].state, .unauthorized)
+        XCTAssertEqual(parsed[2].state, .offline)
+    }
+}

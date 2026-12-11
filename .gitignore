@@ -1,0 +1,44 @@
+# OS & Editor
+.DS_Store
+.AppleDouble
+.LSOverride
+*.swp
+*~
+.idea/
+.vscode/
+
+# macOS / Xcode / SwiftPM
+macos/.build/
+macos/.swiftpm/
+macos/DerivedData/
+*.xcuserstate
+*.xcuserdatad/
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+build/
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/*/build/
+android/*/*/build/
+android/local.properties
+android/captures/
+*.apk
+*.ap_
+*.aab
+*.dex
+*.class
+*.keystore
+*.jks
+!android/gradle/wrapper/gradle-wrapper.jar
+
+# Local secrets & logs
+*.log
+*.env
+.env.*

@@ -1,0 +1,56 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://conduit.local/schemas/envelope.v1.json",
+  "title": "ConduitProtocolEnvelopeV1",
+  "description": "Base JSON envelope for ConduitProtocol v1 control and event frames (FrameType 0x01).",
+  "type": "object",
+  "required": ["type", "id", "timestampMs", "payload"],
+  "properties": {
+    "type": {
+      "type": "string",
+      "pattern": "^[a-z]+\\.[a-z0-9_]+$",
+      "description": "Namespaced message identifier, e.g. session.hello, files.transfer_offer"
+    },
+    "id": {
+      "type": "string",
+      "format": "uuid",
+      "description": "Unique message UUID for correlation and idempotency"
+    },
+    "replyTo": {
+      "type": ["string", "null"],
+      "format": "uuid",
+      "description": "Optional UUID of the request this message responds to"
+    },
+    "timestampMs": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "UTC epoch timestamp in milliseconds"
+    },
+    "error": {
+      "type": ["object", "null"],
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "ERR_UNAUTHORIZED",
+            "ERR_PERMISSION_DENIED",
+            "ERR_UNSUPPORTED_FEATURE",
+            "ERR_CHECKSUM_MISMATCH",
+            "ERR_STORAGE_FULL",
+            "ERR_TRANSPORT_BUSY",
+            "ERR_INVALID_PAYLOAD",
+            "ERR_INTERNAL"
+          ]
+        },
+        "message": { "type": "string" },
+        "recoverable": { "type": "boolean" }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "description": "Domain-specific message payload"
+    }
+  },
+  "additionalProperties": false
+}

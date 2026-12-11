@@ -36,10 +36,10 @@ public protocol DeviceIdentityStore: Sendable {
     func loadOrCreateIdentity(deviceName: String) throws -> DeviceIdentity
 }
 
-/// Production identity store using an app-private Keychain (`conduit.keychain-db` with 0600 local unlock)
-/// so ad-hoc/dev builds resolve `SecIdentity` for TLS 1.3 without triggering login Keychain password prompts.
+/// Production identity store using an app-private Keychain (`conduit_v5.keychain-db` with 0600 local unlock)
+/// and an explicit no-prompt ACL so ad-hoc/dev rebuilds sign TLS 1.3 handshakes without password dialogs.
 public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked Sendable {
-    private let keyTag = Data("local.conduit.identity.key.v4".utf8)
+    private let keyTag = Data("local.conduit.identity.key.v5".utf8)
     private let storageDirectory: URL
     private let lock = NSLock()
     private var cachedKeychain: SecKeychain?
@@ -58,12 +58,9 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
             return existing
         }
 
-        var access: SecAccess?
-        SecAccessCreate("Conduit" as CFString, nil, &access)
-
+        let access = makeNoPromptAccess()
         var privateKeyAttrs: [String: Any] = [
             kSecAttrIsPermanent as String: true,
-            kSecUseKeychain as String: keychain,
             kSecAttrApplicationTag as String: keyTag,
             kSecAttrLabel as String: "Conduit Device Key (\(deviceName))",
             kSecAttrIsExtractable as String: true
@@ -114,6 +111,22 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
         return nil
     }
 
+    private func makeNoPromptAccess() -> SecAccess? {
+        var access: SecAccess?
+        guard SecAccessCreate("Conduit" as CFString, [] as CFArray, &access) == errSecSuccess,
+              let access else {
+            return nil
+        }
+        var aclList: CFArray?
+        if SecAccessCopyACLList(access, &aclList) == errSecSuccess,
+           let acls = aclList as? [SecACL] {
+            for acl in acls {
+                _ = SecACLSetContents(acl, nil, "Conduit" as CFString, SecKeychainPromptSelector())
+            }
+        }
+        return access
+    }
+
     private func openOrCreateAppKeychain() throws -> SecKeychain {
         lock.lock()
         defer { lock.unlock() }
@@ -123,7 +136,7 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
         }
 
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
-        let kcURL = storageDirectory.appendingPathComponent("conduit_v4.keychain-db")
+        let kcURL = storageDirectory.appendingPathComponent("conduit_v5.keychain-db")
         let secretURL = storageDirectory.appendingPathComponent(".kc_secret")
 
         let password: String
@@ -166,8 +179,7 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
             return
         }
 
-        var access: SecAccess?
-        SecAccessCreate("Conduit" as CFString, nil, &access)
+        let access = makeNoPromptAccess()
 
         if let secCert = identity.makeSecCertificate() {
             var certAttrs: [String: Any] = [
@@ -201,8 +213,8 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
     }
 
     private func loadFromDisk() throws -> DeviceIdentity? {
-        let keyURL = storageDirectory.appendingPathComponent("identity_v4.x963")
-        let certURL = storageDirectory.appendingPathComponent("identity_v4.der")
+        let keyURL = storageDirectory.appendingPathComponent("identity_v5.x963")
+        let certURL = storageDirectory.appendingPathComponent("identity_v5.der")
         guard FileManager.default.fileExists(atPath: keyURL.path),
               FileManager.default.fileExists(atPath: certURL.path) else {
             return nil
@@ -215,8 +227,8 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
 
     private func saveToDisk(_ identity: DeviceIdentity) throws {
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
-        let keyURL = storageDirectory.appendingPathComponent("identity_v4.x963")
-        let certURL = storageDirectory.appendingPathComponent("identity_v4.der")
+        let keyURL = storageDirectory.appendingPathComponent("identity_v5.x963")
+        let certURL = storageDirectory.appendingPathComponent("identity_v5.der")
         try identity.privateKey.x963Representation.write(to: keyURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
         try identity.certificateDER.write(to: certURL, options: .atomic)

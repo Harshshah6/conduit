@@ -193,7 +193,7 @@ class PairingClient(
         for ((host, port) in invitation.endpoints) {
             try {
                 val socket = sslContext.socketFactory.createSocket() as SSLSocket
-                socket.connect(InetSocketAddress(host, port), 5_000)
+                socket.connect(InetSocketAddress(host, port), 2_500)
                 socket.startHandshake()
                 return socket
             } catch (e: Exception) {

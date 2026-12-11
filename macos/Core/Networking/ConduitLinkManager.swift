@@ -62,6 +62,7 @@ public final class ConduitLinkManager: ObservableObject {
     private var activePairingTransportSession: ConduitSession?
     private var activeSession: ConduitSession?
     private var activeADBForward: (serial: String, port: UInt16)?
+    private var activeADBReversePorts: [(serial: String, port: UInt16)] = []
 
     public init(
         identityStore: KeychainDeviceIdentityStore = KeychainDeviceIdentityStore(),
@@ -111,6 +112,7 @@ public final class ConduitLinkManager: ObservableObject {
         let localSecIdentity = identityStore.resolveSecIdentity(for: identity)
         let params = TLSConfigurationFactory.makeTLSParameters(
             localSecIdentity: localSecIdentity,
+            requireClientCert: false,
             verifyQueue: networkQueue
         ) { _, _ in
             // During QR pairing, Android presents its X.509 cert inside `pair.request`
@@ -126,8 +128,16 @@ public final class ConduitLinkManager: ObservableObject {
                     switch state {
                     case .ready:
                         if let port = listener.port?.rawValue {
-                            let ips = NetworkAddressHelper.localIPv4Addresses()
-                            let endpoints = ips.map { "\($0):\(port)" }
+                            var endpoints = NetworkAddressHelper.localIPv4Addresses().map { "\($0):\(port)" }
+                            // Also expose USB ADB reverse tunnel if a device is connected over USB.
+                            for adbDev in self.adbBridge.listDevices() where adbDev.state == .device {
+                                if self.adbBridge.reversePort(serial: adbDev.serial, port: port) {
+                                    self.activeADBReversePorts.append((adbDev.serial, port))
+                                    if !endpoints.contains("127.0.0.1:\(port)") {
+                                        endpoints.append("127.0.0.1:\(port)")
+                                    }
+                                }
+                            }
                             let pairingSession = EphemeralPairingSession(
                                 macIdentity: identity,
                                 endpoints: endpoints,
@@ -167,6 +177,10 @@ public final class ConduitLinkManager: ObservableObject {
         activePairingURI = nil
         pairingExpiresAt = nil
         pendingPairing = nil
+        for rev in activeADBReversePorts {
+            adbBridge.removeReverse(serial: rev.serial, port: rev.port)
+        }
+        activeADBReversePorts.removeAll()
     }
 
     public func confirmPendingPairing() {

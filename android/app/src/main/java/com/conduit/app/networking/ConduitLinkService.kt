@@ -8,8 +8,6 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
-import android.net.LocalServerSocket
-import android.net.LocalSocket
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.BatteryManager
@@ -138,7 +136,6 @@ class ConduitLinkService : Service() {
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var tlsServerSocket: SSLServerSocket? = null
-    private var adbLocalServer: LocalServerSocket? = null
     private var activeCloseable: AutoCloseable? = null
 
     override fun onCreate() {
@@ -152,7 +149,6 @@ class ConduitLinkService : Service() {
         startForegroundWithType("Listening for paired Macs")
 
         startTLSServer()
-        startADBLocalServer()
         startNSDDiscovery()
     }
 
@@ -181,7 +177,6 @@ class ConduitLinkService : Service() {
         runCatching { registrationListener?.let { nsdManager?.unregisterService(it) } }
         runCatching { discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) } }
         runCatching { tlsServerSocket?.close() }
-        runCatching { adbLocalServer?.close() }
         runCatching { activeCloseable?.close() }
         ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Disconnected)
         serviceScope.cancel()
@@ -270,8 +265,16 @@ class ConduitLinkService : Service() {
         serviceScope.launch {
             runCatching {
                 val ctx = createMutualTLSContext()
-                val server = (ctx.serverSocketFactory.createServerSocket(0) as SSLServerSocket).apply {
-                    needClientAuth = true
+                val server = runCatching {
+                    (ctx.serverSocketFactory.createServerSocket() as SSLServerSocket).apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(ConduitProtocolConstants.DEFAULT_PORT))
+                        needClientAuth = true
+                    }
+                }.getOrElse {
+                    (ctx.serverSocketFactory.createServerSocket(0) as SSLServerSocket).apply {
+                        needClientAuth = true
+                    }
                 }
                 tlsServerSocket = server
                 val port = server.localPort
@@ -280,49 +283,23 @@ class ConduitLinkService : Service() {
 
                 while (isActive && !server.isClosed) {
                     val client = server.accept() as SSLSocket
+                    val transport = if (client.inetAddress?.isLoopbackAddress == true) {
+                        TransportKind.USB_ADB
+                    } else {
+                        TransportKind.WIFI
+                    }
                     launch {
                         handleSessionStreams(
                             closeable = client,
                             input = client.inputStream,
                             output = client.outputStream,
-                            transport = TransportKind.WIFI
+                            transport = transport
                         )
                     }
                 }
             }.onFailure { err ->
                 if (isActive) {
                     ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Error(err.message ?: "TLS server failed"))
-                }
-            }
-        }
-    }
-
-    private fun startADBLocalServer() {
-        serviceScope.launch {
-            runCatching {
-                val server = LocalServerSocket("conduit_bridge")
-                adbLocalServer = server
-                val ctx = createMutualTLSContext()
-                while (isActive) {
-                    val localSocket: LocalSocket = server.accept()
-                    launch {
-                        // Layer TLS over the ADB-forwarded stream socket
-                        val sslSocket = ctx.socketFactory.createSocket(
-                            SocketAdapter(localSocket),
-                            "127.0.0.1",
-                            ConduitProtocolConstants.DEFAULT_PORT,
-                            true
-                        ) as SSLSocket
-                        sslSocket.useClientMode = false
-                        sslSocket.needClientAuth = true
-                        sslSocket.startHandshake()
-                        handleSessionStreams(
-                            closeable = sslSocket,
-                            input = sslSocket.inputStream,
-                            output = sslSocket.outputStream,
-                            transport = TransportKind.USB_ADB
-                        )
-                    }
                 }
             }
         }
@@ -546,13 +523,4 @@ class ConduitLinkService : Service() {
             )
         }
     }
-}
-
-/** Wraps an Android [LocalSocket] in a minimal [Socket] adapter for SSLSocket layering over ADB. */
-private class SocketAdapter(private val local: LocalSocket) : Socket() {
-    override fun getInputStream(): InputStream = local.inputStream
-    override fun getOutputStream(): OutputStream = local.outputStream
-    override fun close() = local.close()
-    override fun isConnected(): Boolean = local.isConnected
-    override fun isClosed(): Boolean = false
 }

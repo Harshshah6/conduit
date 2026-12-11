@@ -6,6 +6,7 @@ public enum TLSConfigurationFactory {
     /// Builds TLS 1.3 `NWParameters` with optional local `SecIdentity` and peer SPKI verification.
     public static func makeTLSParameters(
         localSecIdentity: SecIdentity?,
+        requireClientCert: Bool = true,
         verifyQueue: DispatchQueue,
         peerCertificateValidator: @escaping @Sendable (_ leafCertificate: SecCertificate, _ spkiHex: String) -> Bool
     ) -> NWParameters {
@@ -19,6 +20,10 @@ public enum TLSConfigurationFactory {
         if let localSecIdentity,
            let secIdentityRef = sec_identity_create(localSecIdentity) {
             sec_protocol_options_set_local_identity(secOptions, secIdentityRef)
+        }
+
+        if requireClientCert {
+            sec_protocol_options_set_peer_authentication_required(secOptions, true)
         }
 
         sec_protocol_options_set_verify_block(secOptions, { _, trust, completion in

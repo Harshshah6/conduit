@@ -52,13 +52,25 @@ public final class ADBBridge: @unchecked Sendable {
         return Self.parseDevicesOutput(output)
     }
 
-    /// Sets up `adb -s <serial> forward tcp:0 localabstract:conduit_bridge` and returns the allocated local TCP port.
-    public func forwardBridgeSocket(serial: String, remoteAbstractSocket: String = "conduit_bridge") -> UInt16? {
-        guard let output = runADB(arguments: ["-s", serial, "forward", "tcp:0", "localabstract:\(remoteAbstractSocket)"]) else {
+    /// Sets up `adb -s <serial> forward tcp:0 tcp:<remotePort>` and returns the allocated local TCP port.
+    public func forwardBridgeSocket(
+        serial: String,
+        remotePort: UInt16 = ConduitProtocolConstants.defaultPort
+    ) -> UInt16? {
+        guard let output = runADB(arguments: ["-s", serial, "forward", "tcp:0", "tcp:\(remotePort)"]) else {
             return nil
         }
         let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
         return UInt16(trimmed)
+    }
+
+    /// Sets up `adb -s <serial> reverse tcp:<port> tcp:<port>` so Android can reach a local Mac listener over USB during QR pairing.
+    public func reversePort(serial: String, port: UInt16) -> Bool {
+        runADB(arguments: ["-s", serial, "reverse", "tcp:\(port)", "tcp:\(port)"]) != nil
+    }
+
+    public func removeReverse(serial: String, port: UInt16) {
+        _ = runADB(arguments: ["-s", serial, "reverse", "--remove", "tcp:\(port)"])
     }
 
     public func removeForward(serial: String, localPort: UInt16) {

@@ -73,6 +73,7 @@ public final class ConduitLinkManager: ObservableObject {
     private var activeSession: ConduitSession?
     private var activeADBForward: (serial: String, port: UInt16)?
     private var activeADBReversePorts: [(serial: String, port: UInt16)] = []
+    private var remoteBrowseTimeoutTask: Task<Void, Never>?
 
     public init(
         identityStore: KeychainDeviceIdentityStore = KeychainDeviceIdentityStore(),
@@ -342,12 +343,20 @@ public final class ConduitLinkManager: ObservableObject {
 
     public func browseRemoteDirectory(path: String) {
         guard let session = activeSession else { return }
+        remoteBrowseTimeoutTask?.cancel()
         isLoadingRemoteFiles = true
+        remoteFilesNotice = nil
         currentRemotePath = path
         session.sendEnvelope(
             ConduitEnvelope(type: ConduitMessageType.filesListReq, payload: FilesListReqPayload(path: path)),
             streamId: 0
         )
+        remoteBrowseTimeoutTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard let self, !Task.isCancelled, self.isLoadingRemoteFiles else { return }
+            self.isLoadingRemoteFiles = false
+            self.remoteFilesNotice = "Android did not respond to storage listing. Make sure the latest Phase 2 Conduit APK is installed on your phone."
+        }
     }
 
     public func refreshUSBDevices() {
@@ -584,6 +593,7 @@ public final class ConduitLinkManager: ObservableObject {
 
         case ConduitMessageType.filesListResp:
             guard let env = try? ConduitCodec.decodeEnvelope(FilesListRespPayload.self, from: frame.payload) else { return }
+            self.remoteBrowseTimeoutTask?.cancel()
             self.isLoadingRemoteFiles = false
             self.currentRemotePath = env.payload.path
             self.remoteFiles = env.payload.entries

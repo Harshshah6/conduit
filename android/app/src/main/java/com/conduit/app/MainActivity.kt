@@ -76,6 +76,15 @@ class MainActivity : ComponentActivity() {
         handleShareIntent(intent)
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        ConduitLinkService.setClipboardForegroundActive(hasFocus)
+        if (hasFocus && ConduitLinkStateHolder.linkState.value is AndroidLinkState.Connected) {
+            // Android 10+ allows reading primaryClip while focused; sync new clipboard items automatically.
+            ConduitLinkService.pushClipboardNow(applicationContext, force = false)
+        }
+    }
+
     @Suppress("DEPRECATION")
     private fun handleShareIntent(intent: Intent?) {
         intent ?: return
@@ -627,7 +636,7 @@ private fun ClipboardTab(
 
         item {
             Text(
-                "Android 10+ restricts background clipboard reads. Use this button, the Quick Settings tile, notification action, or Share Sheet to push to Mac.",
+                "Android 10+ restricts silent background clipboard reads. Conduit auto-syncs whenever you open/return to Conduit, or via the Quick Settings tile, notification action, and Share Sheet.",
                 style = MaterialTheme.typography.bodySmall
             )
         }

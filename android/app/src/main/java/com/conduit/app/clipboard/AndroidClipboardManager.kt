@@ -60,9 +60,26 @@ class AndroidClipboardManager(
     private var seqCounter = 1u
     private var lastRemoteHash: String? = null
     private var lastRemoteTimeMs = 0L
+    private var lastSentOrKnownHash: String? = null
+    private var clipListenerRegistered = false
+
+    private val primaryClipListener = ClipboardManager.OnPrimaryClipChangedListener {
+        readAndSendCurrentClipboard(force = false)
+    }
 
     init {
         loadHistory()
+        lastSentOrKnownHash = ClipboardStateHolder.entries.value.firstOrNull()?.contentHash
+    }
+
+    fun setForegroundListening(enabled: Boolean) {
+        if (enabled && !clipListenerRegistered) {
+            runCatching { clipboard.addPrimaryClipChangedListener(primaryClipListener) }
+            clipListenerRegistered = true
+        } else if (!enabled && clipListenerRegistered) {
+            runCatching { clipboard.removePrimaryClipChangedListener(primaryClipListener) }
+            clipListenerRegistered = false
+        }
     }
 
     fun handleIncomingClipboard(payload: ClipboardSyncPayload) {
@@ -82,6 +99,7 @@ class AndroidClipboardManager(
 
     fun writeToAndroidClipboard(entry: AndroidClipboardEntry) {
         lastRemoteHash = entry.contentHash
+        lastSentOrKnownHash = entry.contentHash
         lastRemoteTimeMs = System.currentTimeMillis()
         when (entry.kind) {
             ClipboardContentKind.TEXT, ClipboardContentKind.URL -> {
@@ -94,8 +112,8 @@ class AndroidClipboardManager(
         }
     }
 
-    fun readAndSendCurrentClipboard(): Boolean {
-        val clip = clipboard.primaryClip ?: return false
+    fun readAndSendCurrentClipboard(force: Boolean = true): Boolean {
+        val clip = runCatching { clipboard.primaryClip }.getOrNull() ?: return false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val isSensitive = clip.description.extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) ?: false
             if (isSensitive) return false
@@ -107,6 +125,10 @@ class AndroidClipboardManager(
         if (hash == lastRemoteHash && System.currentTimeMillis() - lastRemoteTimeMs < 5000L) {
             return false
         }
+        if (!force && hash == lastSentOrKnownHash) {
+            return false
+        }
+        lastSentOrKnownHash = hash
 
         val kind = if (looksLikeUrl(limited)) ClipboardContentKind.URL else ClipboardContentKind.TEXT
         val deviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"

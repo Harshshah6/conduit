@@ -139,12 +139,16 @@ class ConduitLinkService : Service() {
             }
         }
 
-        fun pushClipboardNow(context: Context): Boolean {
+        fun pushClipboardNow(context: Context, force: Boolean = true): Boolean {
             val svc = activeService ?: run {
                 start(context)
                 return false
             }
-            return svc.clipboardManager.readAndSendCurrentClipboard()
+            return svc.clipboardManager.readAndSendCurrentClipboard(force = force)
+        }
+
+        fun setClipboardForegroundActive(active: Boolean) {
+            activeService?.clipboardManager?.setForegroundListening(active)
         }
 
         fun sendFilesToMac(uris: List<Uri>) {

@@ -1,8 +1,10 @@
 package com.conduit.core.protocol
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ConduitProtocolTest {
@@ -84,5 +86,21 @@ class ConduitProtocolTest {
         assertEquals(ConduitMessageType.SESSION_HELLO, header.type)
         val decodedPayload = ConduitCodec.decodePayload<SessionHelloPayload>(header)
         assertEquals(hello, decodedPayload)
+    }
+
+    @Test
+    fun fileChunkPayloadAndTamperDetection() {
+        val data = "Conduit chunk payload bytes".encodeToByteArray()
+        val chunk = FileChunkPayload.create(offset = 1_048_576L, data = data)
+        val encoded = chunk.encode()
+        assertEquals(FileChunkPayload.HEADER_SIZE + data.size, encoded.size)
+
+        val decoded = FileChunkPayload.decode(encoded)
+        assertEquals(chunk, decoded)
+        assertTrue(decoded!!.verifyDigest())
+
+        val tampered = encoded.copyOf()
+        tampered[tampered.lastIndex] = (tampered[tampered.lastIndex].toInt() xor 0xFF).toByte()
+        assertFalse(FileChunkPayload.decode(tampered)!!.verifyDigest())
     }
 }

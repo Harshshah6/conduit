@@ -144,7 +144,8 @@ public struct MainWindowView: View {
                     linkManager.startQRPairing()
                     showPairingSheet = true
                 },
-                onOpenDevices: { selection = .devices }
+                onOpenDevices: { selection = .devices },
+                onSelectSection: { selection = $0 }
             )
         case .devices:
             DevicesView(
@@ -154,6 +155,10 @@ public struct MainWindowView: View {
                     showPairingSheet = true
                 }
             )
+        case .files:
+            FilesView(linkManager: linkManager)
+        case .clipboard:
+            ClipboardView(linkManager: linkManager)
         case .settings:
             SettingsView(linkManager: linkManager)
         default:

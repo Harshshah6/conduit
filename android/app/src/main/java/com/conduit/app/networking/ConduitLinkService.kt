@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.BatteryManager
@@ -17,11 +18,14 @@ import android.os.IBinder
 import android.os.StatFs
 import androidx.core.app.NotificationCompat
 import com.conduit.app.MainActivity
+import com.conduit.app.clipboard.AndroidClipboardManager
+import com.conduit.app.clipboard.ClipboardTrampolineActivity
+import com.conduit.app.files.AndroidFileTransferManager
 import com.conduit.app.security.DeviceIdentityManager
 import com.conduit.app.security.LocalDeviceIdentity
-import com.conduit.app.security.TrustedMacDevice
 import com.conduit.app.security.TrustedMacStore
 import com.conduit.app.security.X509CertificateGenerator
+import com.conduit.core.protocol.ClipboardSyncPayload
 import com.conduit.core.protocol.ConduitCodec
 import com.conduit.core.protocol.ConduitEnvelope
 import com.conduit.core.protocol.ConduitFrame
@@ -30,6 +34,11 @@ import com.conduit.core.protocol.ConduitFrameType
 import com.conduit.core.protocol.ConduitMessageType
 import com.conduit.core.protocol.ConduitProtocolConstants
 import com.conduit.core.protocol.DeviceStatusPayload
+import com.conduit.core.protocol.FileTransferAcceptPayload
+import com.conduit.core.protocol.FileTransferCompletePayload
+import com.conduit.core.protocol.FileTransferControlPayload
+import com.conduit.core.protocol.FileTransferOfferPayload
+import com.conduit.core.protocol.FilesListReqPayload
 import com.conduit.core.protocol.SessionHelloAckPayload
 import com.conduit.core.protocol.SessionHelloPayload
 import com.conduit.core.protocol.TransportKind
@@ -103,6 +112,10 @@ class ConduitLinkService : Service() {
         private const val EXTRA_PORT = "port"
         private const val EXTRA_NAME = "name"
 
+        @Volatile
+        var activeService: ConduitLinkService? = null
+            private set
+
         fun start(context: Context) {
             val intent = Intent(context, ConduitLinkService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -125,25 +138,56 @@ class ConduitLinkService : Service() {
                 context.startService(intent)
             }
         }
+
+        fun pushClipboardNow(context: Context): Boolean {
+            val svc = activeService ?: run {
+                start(context)
+                return false
+            }
+            return svc.clipboardManager.readAndSendCurrentClipboard()
+        }
+
+        fun sendFilesToMac(uris: List<Uri>) {
+            activeService?.fileTransferManager?.sendUrisToMac(uris)
+        }
+
+        fun sendSharedClipboard(text: String?, imageUri: Uri?) {
+            activeService?.clipboardManager?.sendSharedTextOrImage(text, imageUri)
+        }
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private lateinit var identityManager: DeviceIdentityManager
     private lateinit var trustedMacStore: TrustedMacStore
     private lateinit var identity: LocalDeviceIdentity
+    lateinit var fileTransferManager: AndroidFileTransferManager
+        private set
+    lateinit var clipboardManager: AndroidClipboardManager
+        private set
 
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var tlsServerSocket: SSLServerSocket? = null
     private var activeCloseable: AutoCloseable? = null
+    private val writeLock = Any()
+    @Volatile
+    private var activeOutputStream: OutputStream? = null
 
     override fun onCreate() {
         super.onCreate()
+        activeService = this
         identityManager = DeviceIdentityManager(applicationContext)
         trustedMacStore = TrustedMacStore(applicationContext)
         identity = identityManager.loadOrCreateIdentity()
         nsdManager = getSystemService(Context.NSD_SERVICE) as? NsdManager
+
+        fileTransferManager = AndroidFileTransferManager(applicationContext, serviceScope) { frame ->
+            sendFrameSafe(frame)
+        }
+        clipboardManager = AndroidClipboardManager(applicationContext) { frame ->
+            sendFrameSafe(frame)
+        }
 
         createNotificationChannel()
         startForegroundWithType("Listening for paired Macs")
@@ -174,12 +218,28 @@ class ConduitLinkService : Service() {
 
     override fun onDestroy() {
         super.onDestroy()
+        if (activeService === this) {
+            activeService = null
+        }
         runCatching { registrationListener?.let { nsdManager?.unregisterService(it) } }
         runCatching { discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) } }
         runCatching { tlsServerSocket?.close() }
         runCatching { activeCloseable?.close() }
         ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Disconnected)
         serviceScope.cancel()
+    }
+
+    private fun sendFrameSafe(frame: ConduitFrame) {
+        val bytes = frame.encode()
+        serviceScope.launch {
+            synchronized(writeLock) {
+                val out = activeOutputStream ?: return@synchronized
+                runCatching {
+                    out.write(bytes)
+                    out.flush()
+                }
+            }
+        }
     }
 
     private fun startForegroundWithType(statusText: String) {
@@ -202,6 +262,14 @@ class ConduitLinkService : Service() {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE
         )
+        val clipIntent = PendingIntent.getActivity(
+            this,
+            2,
+            Intent(this, ClipboardTrampolineActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            PendingIntent.FLAG_IMMUTABLE
+        )
         val stopIntent = PendingIntent.getService(
             this,
             1,
@@ -216,6 +284,7 @@ class ConduitLinkService : Service() {
             .setOngoing(true)
             .setSilent(true)
             .setContentIntent(openIntent)
+            .addAction(0, "Send Clipboard", clipIntent)
             .addAction(0, "Stop", stopIntent)
             .build()
     }
@@ -344,6 +413,7 @@ class ConduitLinkService : Service() {
     ) {
         activeCloseable?.let { runCatching { it.close() } }
         activeCloseable = closeable
+        activeOutputStream = output
 
         val deviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
         val hello = SessionHelloPayload(
@@ -351,26 +421,27 @@ class ConduitLinkService : Service() {
             deviceName = deviceName,
             platform = "android",
             osVersion = Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString(),
-            appVersion = "0.1.0",
+            appVersion = "0.2.0",
             transport = transport,
-            capabilities = listOf("files.chunked", "clipboard.v1", "notifications.v1"),
+            capabilities = listOf("files.chunked", "clipboard.v1"),
             featurePermissions = emptyMap()
         )
         val decoder = ConduitFrameDecoder()
-        val buffer = ByteArray(32_768)
+        val buffer = ByteArray(65_536)
         var seqOut = 1u
 
         try {
             if (closeable is SSLSocket) {
                 closeable.startHandshake()
             }
-            val helloFrame = ConduitCodec.encodeFrame(
-                ConduitEnvelope(type = ConduitMessageType.SESSION_HELLO, payload = hello),
-                streamId = 0u,
-                sequenceNo = 0u
+            writeEncoded(
+                output,
+                ConduitCodec.encodeFrame(
+                    ConduitEnvelope(type = ConduitMessageType.SESSION_HELLO, payload = hello),
+                    streamId = 0u,
+                    sequenceNo = 0u
+                )
             )
-            output.write(helloFrame.encode())
-            output.flush()
 
             while (true) {
                 val read = input.read(buffer)
@@ -381,15 +452,19 @@ class ConduitLinkService : Service() {
                     when (frame.frameType) {
                         ConduitFrameType.HEARTBEAT -> {
                             if (frame.payload.decodeToString() == "PING") {
-                                val pong = ConduitFrame(
-                                    frameType = ConduitFrameType.HEARTBEAT,
-                                    streamId = 0u,
-                                    sequenceNo = seqOut++,
-                                    payload = "PONG".encodeToByteArray()
+                                writeEncoded(
+                                    output,
+                                    ConduitFrame(
+                                        frameType = ConduitFrameType.HEARTBEAT,
+                                        streamId = 0u,
+                                        sequenceNo = seqOut++,
+                                        payload = "PONG".encodeToByteArray()
+                                    )
                                 )
-                                output.write(pong.encode())
-                                output.flush()
                             }
+                        }
+                        ConduitFrameType.FILE_CHUNK -> {
+                            fileTransferManager.handleIncomingChunk(frame)
                         }
                         ConduitFrameType.JSON_CONTROL -> {
                             val header = ConduitCodec.decodeHeader(frame.payload)
@@ -405,7 +480,8 @@ class ConduitLinkService : Service() {
                                         osVersion = Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString(),
                                         capabilities = hello.capabilities
                                     )
-                                    output.write(
+                                    writeEncoded(
+                                        output,
                                         ConduitCodec.encodeFrame(
                                             ConduitEnvelope(
                                                 type = ConduitMessageType.SESSION_HELLO_ACK,
@@ -414,7 +490,7 @@ class ConduitLinkService : Service() {
                                             ),
                                             streamId = 0u,
                                             sequenceNo = seqOut++
-                                        ).encode()
+                                        )
                                     )
                                     sendDeviceStatus(output, seqOut++)
                                 }
@@ -430,6 +506,42 @@ class ConduitLinkService : Service() {
                                     }
                                     return
                                 }
+                                ConduitMessageType.FILES_LIST_REQ -> {
+                                    val req = ConduitCodec.decodePayload<FilesListReqPayload>(header)
+                                    val resp = fileTransferManager.listDirectory(req.path)
+                                    writeEncoded(
+                                        output,
+                                        ConduitCodec.encodeFrame(
+                                            ConduitEnvelope(
+                                                type = ConduitMessageType.FILES_LIST_RESP,
+                                                replyTo = header.id,
+                                                payload = resp
+                                            ),
+                                            streamId = 0u,
+                                            sequenceNo = seqOut++
+                                        )
+                                    )
+                                }
+                                ConduitMessageType.FILES_TRANSFER_OFFER -> {
+                                    val offer = ConduitCodec.decodePayload<FileTransferOfferPayload>(header)
+                                    fileTransferManager.handleTransferOffer(offer)
+                                }
+                                ConduitMessageType.FILES_TRANSFER_ACCEPT -> {
+                                    val accept = ConduitCodec.decodePayload<FileTransferAcceptPayload>(header)
+                                    fileTransferManager.handleTransferAccept(accept)
+                                }
+                                ConduitMessageType.FILES_TRANSFER_COMPLETE -> {
+                                    val complete = ConduitCodec.decodePayload<FileTransferCompletePayload>(header)
+                                    fileTransferManager.handleTransferComplete(complete)
+                                }
+                                ConduitMessageType.FILES_TRANSFER_CONTROL -> {
+                                    val ctrl = ConduitCodec.decodePayload<FileTransferControlPayload>(header)
+                                    fileTransferManager.handleTransferControl(ctrl)
+                                }
+                                ConduitMessageType.CLIPBOARD_SYNC -> {
+                                    val clip = ConduitCodec.decodePayload<ClipboardSyncPayload>(header)
+                                    clipboardManager.handleIncomingClipboard(clip)
+                                }
                             }
                         }
                         else -> Unit
@@ -442,6 +554,9 @@ class ConduitLinkService : Service() {
                 ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Error(message))
             }
         } finally {
+            if (activeOutputStream === output) {
+                activeOutputStream = null
+            }
             runCatching { closeable.close() }
             if (ConduitLinkStateHolder.linkState.value is AndroidLinkState.Connected) {
                 val port = tlsServerSocket?.localPort
@@ -452,6 +567,14 @@ class ConduitLinkService : Service() {
                 }
                 updateNotification("Disconnected — Tap to reconnect")
             }
+        }
+    }
+
+    private fun writeEncoded(output: OutputStream, frame: ConduitFrame) {
+        val bytes = frame.encode()
+        synchronized(writeLock) {
+            output.write(bytes)
+            output.flush()
         }
     }
 
@@ -476,13 +599,14 @@ class ConduitLinkService : Service() {
             storageFreeBytes = free,
             storageTotalBytes = total
         )
-        val frame = ConduitCodec.encodeFrame(
-            ConduitEnvelope(type = ConduitMessageType.DEVICE_STATUS, payload = status),
-            streamId = 0u,
-            sequenceNo = seq
+        writeEncoded(
+            output,
+            ConduitCodec.encodeFrame(
+                ConduitEnvelope(type = ConduitMessageType.DEVICE_STATUS, payload = status),
+                streamId = 0u,
+                sequenceNo = seq
+            )
         )
-        output.write(frame.encode())
-        output.flush()
     }
 
     private fun updateNotification(text: String) {

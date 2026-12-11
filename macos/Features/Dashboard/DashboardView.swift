@@ -1,19 +1,28 @@
+import AppKit
 import ConduitCore
 import SwiftUI
 
 public struct DashboardView: View {
     @ObservedObject var linkManager: ConduitLinkManager
+    @ObservedObject var transferManager: FileTransferManager
+    @ObservedObject var clipboardManager: ClipboardSyncManager
+
     let onOpenPairing: () -> Void
     let onOpenDevices: () -> Void
+    let onSelectSection: (SidebarSection) -> Void
 
     public init(
         linkManager: ConduitLinkManager,
         onOpenPairing: @escaping () -> Void,
-        onOpenDevices: @escaping () -> Void
+        onOpenDevices: @escaping () -> Void,
+        onSelectSection: @escaping (SidebarSection) -> Void
     ) {
         self.linkManager = linkManager
+        self.transferManager = linkManager.fileTransferManager
+        self.clipboardManager = linkManager.clipboardManager
         self.onOpenPairing = onOpenPairing
         self.onOpenDevices = onOpenDevices
+        self.onSelectSection = onSelectSection
     }
 
     public var body: some View {
@@ -23,8 +32,14 @@ public struct DashboardView: View {
 
                 if let device = linkManager.activeDevice {
                     connectedDevicePanel(device)
+                    quickActionsBar
                 } else {
                     disconnectedStatePanel
+                }
+
+                HStack(alignment: .top, spacing: 16) {
+                    recentTransfersBox
+                    recentClipboardBox
                 }
 
                 if let error = linkManager.lastError {
@@ -55,7 +70,7 @@ public struct DashboardView: View {
     }
 
     private func connectedDevicePanel(_ device: ActiveDeviceContext) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             GroupBox {
                 HStack(spacing: 16) {
                     Image(systemName: "iphone.gen3")
@@ -65,7 +80,7 @@ public struct DashboardView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(device.deviceName)
                             .font(.headline)
-                        Text("Android \(device.osVersion) • \(device.transport == .wifi ? "Wi-Fi mTLS 1.3" : "USB Bridge")")
+                        Text("Android \(device.osVersion) • \(device.transport == .wifi ? "Wi-Fi mTLS 1.3" : "USB ADB Bridge")")
                             .font(.subheadline)
                             .foregroundColor(.secondary)
                         if let rtt = device.rttMs {
@@ -99,16 +114,116 @@ public struct DashboardView: View {
                         icon: "internaldrive"
                     )
                     metricCard(
-                        title: "Capabilities",
-                        value: "\(device.capabilities.count)",
-                        subtitle: "Negotiated modules",
-                        icon: "checkmark.shield"
+                        title: "Clipboard Sync",
+                        value: clipboardManager.isSyncEnabled ? "Active" : "Paused",
+                        subtitle: "\(clipboardManager.entries.count) saved item(s)",
+                        icon: "doc.on.clipboard"
                     )
                 }
             } else {
                 Text("Waiting for device telemetry frame (`device.status`)…")
                     .font(.caption)
                     .foregroundColor(.secondary)
+            }
+        }
+    }
+
+    private var quickActionsBar: some View {
+        HStack(spacing: 10) {
+            Button {
+                let panel = NSOpenPanel()
+                panel.canChooseFiles = true
+                panel.canChooseDirectories = true
+                panel.allowsMultipleSelection = true
+                panel.prompt = "Send to Android"
+                if panel.runModal() == .OK {
+                    transferManager.enqueueUpload(urls: panel.urls, remoteDirectory: "")
+                    onSelectSection(.files)
+                }
+            } label: {
+                Label("Send Files", systemImage: "arrow.up.doc")
+            }
+            .buttonStyle(.borderedProminent)
+
+            Button {
+                clipboardManager.pushCurrentPasteboard()
+            } label: {
+                Label("Push Clipboard", systemImage: "doc.on.clipboard")
+            }
+
+            Button {
+                onSelectSection(.files)
+            } label: {
+                Label("Browse Storage", systemImage: "folder")
+            }
+
+            Button {
+                onSelectSection(.clipboard)
+            } label: {
+                Label("Clipboard History", systemImage: "list.bullet.rectangle")
+            }
+        }
+    }
+
+    private var recentTransfersBox: some View {
+        GroupBox("Recent Transfers") {
+            let recent = Array(transferManager.records.prefix(5))
+            if recent.isEmpty {
+                Text("No file transfers recorded yet.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(recent) { rec in
+                        HStack {
+                            Image(systemName: rec.direction == .upload ? "arrow.up.circle" : "arrow.down.circle")
+                                .foregroundColor(rec.status == .completed ? .green : .accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(rec.fileName).font(.subheadline).lineLimit(1)
+                                Text("\(rec.status.rawValue.capitalized) • \(ByteCountFormatter.string(fromByteCount: rec.totalBytes, countStyle: .file))")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                        }
+                    }
+                }
+                .padding(6)
+            }
+        }
+    }
+
+    private var recentClipboardBox: some View {
+        GroupBox("Recent Clipboard") {
+            let recent = Array(clipboardManager.entries.prefix(5))
+            if recent.isEmpty {
+                Text("No clipboard history yet.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(recent) { entry in
+                        HStack {
+                            Image(systemName: entry.kind == .url ? "link" : (entry.kind == .image ? "photo" : "doc.text"))
+                                .foregroundColor(.accentColor)
+                            Text(entry.text ?? "Image (\(entry.mimeType))")
+                                .font(.subheadline)
+                                .lineLimit(1)
+                            Spacer()
+                            Button {
+                                clipboardManager.copyToMacPasteboard(entry)
+                            } label: {
+                                Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+                .padding(6)
             }
         }
     }
@@ -141,7 +256,7 @@ public struct DashboardView: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 32)
+            .padding(.vertical, 28)
         }
     }
 

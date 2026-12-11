@@ -3,10 +3,12 @@ package com.conduit.app
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -25,8 +27,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.conduit.app.clipboard.AndroidClipboardEntry
+import com.conduit.app.clipboard.ClipboardStateHolder
+import com.conduit.app.files.AndroidTransferRecord
+import com.conduit.app.files.AndroidTransferStatus
+import com.conduit.app.files.TransferStateHolder
 import com.conduit.app.networking.AndroidLinkState
 import com.conduit.app.networking.ConduitLinkService
 import com.conduit.app.networking.ConduitLinkStateHolder
@@ -36,6 +44,8 @@ import com.conduit.app.security.PairingClient
 import com.conduit.app.security.PairingVerificationState
 import com.conduit.app.security.TrustedMacDevice
 import com.conduit.app.security.TrustedMacStore
+import com.conduit.core.protocol.ClipboardContentKind
+import com.conduit.core.protocol.TransferDirection
 import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
@@ -43,6 +53,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         ConduitLinkService.start(applicationContext)
+        handleShareIntent(intent)
 
         setContent {
             val darkTheme = isSystemInDarkTheme()
@@ -56,6 +67,44 @@ class MainActivity : ComponentActivity() {
             }
             MaterialTheme(colorScheme = colorScheme) {
                 ConduitRootScreen()
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleShareIntent(intent)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleShareIntent(intent: Intent?) {
+        intent ?: return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
+                val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                }
+                if (!sharedText.isNullOrBlank()) {
+                    ConduitLinkService.sendSharedClipboard(sharedText, null)
+                    Toast.makeText(this, "Sent shared text to Mac", Toast.LENGTH_SHORT).show()
+                } else if (streamUri != null) {
+                    ConduitLinkService.sendFilesToMac(listOf(streamUri))
+                    Toast.makeText(this, "Sending shared file to Mac", Toast.LENGTH_SHORT).show()
+                }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                if (!uris.isNullOrEmpty()) {
+                    ConduitLinkService.sendFilesToMac(uris)
+                    Toast.makeText(this, "Sending ${uris.size} files to Mac", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
@@ -83,6 +132,9 @@ fun ConduitRootScreen() {
     var trustedMacs by remember { mutableStateOf(trustedStore.allDevices()) }
     val linkState by ConduitLinkStateHolder.linkState.collectAsState()
     val discoveredMacs by ConduitLinkStateHolder.discoveredMacs.collectAsState()
+    val transferRecords by TransferStateHolder.records.collectAsState()
+    val clipboardEntries by ClipboardStateHolder.entries.collectAsState()
+    val destTreeUri by TransferStateHolder.customDestinationTreeUri.collectAsState()
 
     var selectedTab by remember { mutableStateOf(AndroidTab.Home) }
     var showScanner by remember { mutableStateOf(false) }
@@ -102,6 +154,33 @@ fun ConduitRootScreen() {
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            for (u in uris) {
+                runCatching {
+                    context.contentResolver.takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+            }
+            ConduitLinkService.sendFilesToMac(uris)
+            selectedTab = AndroidTab.Files
+        }
+    }
+
+    val folderGrantLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            ConduitLinkService.activeService?.fileTransferManager?.setDestinationTreeUri(treeUri)
+            Toast.makeText(context, "Folder granted for browsing & receiving files", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -187,7 +266,17 @@ fun ConduitRootScreen() {
                 AndroidTab.Home -> HomeTab(
                     linkState = linkState,
                     trustedCount = trustedMacs.size,
-                    onGoToDevices = { selectedTab = AndroidTab.Devices }
+                    recentTransfers = transferRecords.take(3),
+                    onGoToDevices = { selectedTab = AndroidTab.Devices },
+                    onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
+                    onPushClipboard = {
+                        val ok = ConduitLinkService.pushClipboardNow(context)
+                        Toast.makeText(
+                            context,
+                            if (ok) "Clipboard sent to Mac" else "Nothing new in clipboard (or not connected)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 )
                 AndroidTab.Devices -> DevicesTab(
                     linkState = linkState,
@@ -215,8 +304,36 @@ fun ConduitRootScreen() {
                         trustedMacs = trustedStore.allDevices()
                     }
                 )
-                AndroidTab.Files -> RoadmapTab("Files", "Phase 2: Two-way chunked file transfers and storage browser.")
-                AndroidTab.Clipboard -> RoadmapTab("Clipboard", "Phase 2: Universal clipboard history, Quick Settings Tile, and Share Sheet sync.")
+                AndroidTab.Files -> FilesTab(
+                    isConnected = linkState is AndroidLinkState.Connected,
+                    records = transferRecords,
+                    destTreeUri = destTreeUri,
+                    onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
+                    onGrantFolder = { folderGrantLauncher.launch(null) },
+                    onClearHistory = { ConduitLinkService.activeService?.fileTransferManager?.clearHistory() }
+                )
+                AndroidTab.Clipboard -> ClipboardTab(
+                    isConnected = linkState is AndroidLinkState.Connected,
+                    entries = clipboardEntries,
+                    onSendCurrentClipboard = {
+                        val ok = ConduitLinkService.pushClipboardNow(context)
+                        Toast.makeText(
+                            context,
+                            if (ok) "Clipboard sent to Mac" else "Clipboard is empty or restricted",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    onTogglePin = { id -> ConduitLinkService.activeService?.clipboardManager?.togglePin(id) },
+                    onCopyLocal = { entry ->
+                        ConduitLinkService.activeService?.clipboardManager?.writeToAndroidClipboard(entry)
+                        Toast.makeText(context, "Copied to Android clipboard", Toast.LENGTH_SHORT).show()
+                    },
+                    onPushEntry = { entry ->
+                        ConduitLinkService.activeService?.clipboardManager?.sendEntry(entry)
+                        Toast.makeText(context, "Sent to Mac", Toast.LENGTH_SHORT).show()
+                    },
+                    onClearUnpinned = { ConduitLinkService.activeService?.clipboardManager?.clearUnpinned() }
+                )
                 AndroidTab.Settings -> SettingsTab(localDeviceId = localIdentity.deviceId)
             }
         }
@@ -303,40 +420,261 @@ fun ConduitRootScreen() {
 private fun HomeTab(
     linkState: AndroidLinkState,
     trustedCount: Int,
-    onGoToDevices: () -> Unit
+    recentTransfers: List<AndroidTransferRecord>,
+    onGoToDevices: () -> Unit,
+    onPickFiles: () -> Unit,
+    onPushClipboard: () -> Unit
 ) {
-    Column(
+    LazyColumn(
         modifier = Modifier
             .fillMaxSize()
             .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp)
+        verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        ElevatedCard(modifier = Modifier.fillMaxWidth()) {
-            Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("Link Status", style = MaterialTheme.typography.labelLarge)
-                when (linkState) {
-                    is AndroidLinkState.Connected -> {
-                        Text("Connected to ${linkState.macName}", style = MaterialTheme.typography.titleMedium)
-                        Text("Transport: ${linkState.transport.name} • mTLS 1.3 Verified", style = MaterialTheme.typography.bodySmall)
+        item {
+            ElevatedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Link Status", style = MaterialTheme.typography.labelLarge)
+                    when (linkState) {
+                        is AndroidLinkState.Connected -> {
+                            Text("Connected to ${linkState.macName}", style = MaterialTheme.typography.titleMedium)
+                            Text("Transport: ${linkState.transport.name} • mTLS 1.3 Verified", style = MaterialTheme.typography.bodySmall)
+                        }
+                        is AndroidLinkState.Listening -> {
+                            Text("Ready & Listening (Port ${linkState.port})", style = MaterialTheme.typography.titleMedium)
+                            Text("$trustedCount paired Mac(s) • Waiting on Wi-Fi or USB", style = MaterialTheme.typography.bodySmall)
+                        }
+                        is AndroidLinkState.Connecting -> {
+                            Text("Connecting to ${linkState.targetName}…", style = MaterialTheme.typography.titleMedium)
+                        }
+                        is AndroidLinkState.Error -> {
+                            Text("Connection Error", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
+                            Text(linkState.message, style = MaterialTheme.typography.bodySmall)
+                        }
+                        AndroidLinkState.Disconnected -> {
+                            Text("Disconnected", style = MaterialTheme.typography.titleMedium)
+                        }
                     }
-                    is AndroidLinkState.Listening -> {
-                        Text("Ready & Listening (Port ${linkState.port})", style = MaterialTheme.typography.titleMedium)
-                        Text("$trustedCount paired Mac(s) • Waiting on Wi-Fi or USB", style = MaterialTheme.typography.bodySmall)
-                    }
-                    is AndroidLinkState.Connecting -> {
-                        Text("Connecting to ${linkState.targetName}…", style = MaterialTheme.typography.titleMedium)
-                    }
-                    is AndroidLinkState.Error -> {
-                        Text("Connection Error", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.error)
-                        Text(linkState.message, style = MaterialTheme.typography.bodySmall)
-                    }
-                    AndroidLinkState.Disconnected -> {
-                        Text("Disconnected", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(4.dp))
+                    Button(onClick = onGoToDevices) {
+                        Text(if (trustedCount == 0) "Pair a Mac" else "Manage Macs")
                     }
                 }
-                Spacer(Modifier.height(4.dp))
-                Button(onClick = onGoToDevices) {
-                    Text(if (trustedCount == 0) "Pair a Mac" else "Manage Macs")
+            }
+        }
+
+        item {
+            Text("Quick Actions", style = MaterialTheme.typography.titleMedium)
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                FilledTonalButton(
+                    onClick = onPickFiles,
+                    enabled = linkState is AndroidLinkState.Connected,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.UploadFile, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Send Files")
+                }
+                FilledTonalButton(
+                    onClick = onPushClipboard,
+                    enabled = linkState is AndroidLinkState.Connected,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.ContentPasteGo, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Send Clipboard")
+                }
+            }
+        }
+
+        if (recentTransfers.isNotEmpty()) {
+            item { Text("Recent Transfers", style = MaterialTheme.typography.titleMedium) }
+            items(recentTransfers, key = { it.transferId }) { rec ->
+                TransferRowCard(rec)
+            }
+        }
+    }
+}
+
+@Composable
+private fun FilesTab(
+    isConnected: Boolean,
+    records: List<AndroidTransferRecord>,
+    destTreeUri: String?,
+    onPickFiles: () -> Unit,
+    onGrantFolder: () -> Unit,
+    onClearHistory: () -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(onClick = onPickFiles, enabled = isConnected) {
+                    Icon(Icons.Default.UploadFile, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Send Files to Mac")
+                }
+                OutlinedButton(onClick = onGrantFolder) {
+                    Icon(Icons.Default.CreateNewFolder, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text("Grant Folder")
+                }
+            }
+        }
+
+        item {
+            Text(
+                text = if (destTreeUri != null) {
+                    "Receiving folder: Granted SAF tree (Mac can also browse it)"
+                } else {
+                    "Receiving folder: Downloads/Conduit (default)"
+                },
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("Transfer History", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                if (records.isNotEmpty()) {
+                    TextButton(onClick = onClearHistory) { Text("Clear") }
+                }
+            }
+        }
+
+        if (records.isEmpty()) {
+            item {
+                Text("No transfers yet. Pick files on Android or drag files in Conduit on Mac.", style = MaterialTheme.typography.bodySmall)
+            }
+        } else {
+            items(records, key = { it.transferId }) { rec ->
+                TransferRowCard(rec)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TransferRowCard(rec: AndroidTransferRecord) {
+    OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = if (rec.direction == TransferDirection.UPLOAD) Icons.Default.ArrowUpward else Icons.Default.ArrowDownward,
+                    contentDescription = null,
+                    tint = if (rec.status == AndroidTransferStatus.COMPLETED) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(rec.fileName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                if (rec.status == AndroidTransferStatus.COMPLETED && rec.sha256 != null) {
+                    Text("SHA-256 ✓", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                }
+            }
+            if (rec.status == AndroidTransferStatus.TRANSFERRING || rec.status == AndroidTransferStatus.QUEUED) {
+                val progress = if (rec.totalBytes > 0) (rec.bytesTransferred.toFloat() / rec.totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
+            }
+            Text(
+                text = "${rec.status.name.lowercase().replaceFirstChar { it.uppercase() }} • ${formatBytes(rec.bytesTransferred)} / ${formatBytes(rec.totalBytes)}",
+                style = MaterialTheme.typography.bodySmall
+            )
+            if (rec.errorMessage != null) {
+                Text(rec.errorMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ClipboardTab(
+    isConnected: Boolean,
+    entries: List<AndroidClipboardEntry>,
+    onSendCurrentClipboard: () -> Unit,
+    onTogglePin: (String) -> Unit,
+    onCopyLocal: (AndroidClipboardEntry) -> Unit,
+    onPushEntry: (AndroidClipboardEntry) -> Unit,
+    onClearUnpinned: () -> Unit
+) {
+    var query by remember { mutableStateOf("") }
+    val filtered = remember(entries, query) {
+        if (query.isBlank()) entries
+        else entries.filter { (it.text ?: "").contains(query, ignoreCase = true) || it.sourceDeviceName.contains(query, ignoreCase = true) }
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        item {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Button(onClick = onSendCurrentClipboard, enabled = isConnected) {
+                    Icon(Icons.Default.ContentPasteGo, contentDescription = null)
+                    Spacer(Modifier.width(8.dp))
+                    Text("Send Clipboard to Mac")
+                }
+                if (entries.isNotEmpty()) {
+                    TextButton(onClick = onClearUnpinned) { Text("Clear") }
+                }
+            }
+        }
+
+        item {
+            Text(
+                "Android 10+ restricts background clipboard reads. Use this button, the Quick Settings tile, notification action, or Share Sheet to push to Mac.",
+                style = MaterialTheme.typography.bodySmall
+            )
+        }
+
+        item {
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                label = { Text("Search clipboard history") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+        }
+
+        if (filtered.isEmpty()) {
+            item { Text("No clipboard history yet.", style = MaterialTheme.typography.bodySmall) }
+        } else {
+            items(filtered, key = { it.itemId }) { entry ->
+                OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = when (entry.kind) {
+                                ClipboardContentKind.IMAGE -> "[Image ${entry.mimeType}]"
+                                else -> entry.text.orEmpty()
+                            },
+                            maxLines = 4,
+                            overflow = TextOverflow.Ellipsis,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(entry.sourceDeviceName, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
+                            IconButton(onClick = { onTogglePin(entry.itemId) }) {
+                                Icon(
+                                    imageVector = if (entry.isPinned) Icons.Default.PushPin else Icons.Default.BookmarkBorder,
+                                    contentDescription = "Pin"
+                                )
+                            }
+                            IconButton(onClick = { onCopyLocal(entry) }) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy")
+                            }
+                            if (isConnected) {
+                                IconButton(onClick = { onPushEntry(entry) }) {
+                                    Icon(Icons.Default.Send, contentDescription = "Send to Mac")
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -413,27 +751,18 @@ private fun DevicesTab(
             )
         }
 
-        item {
-            Text("Paired Macs", style = MaterialTheme.typography.titleMedium)
-        }
+        item { Text("Paired Macs", style = MaterialTheme.typography.titleMedium) }
         if (trustedMacs.isEmpty()) {
-            item {
-                Text("No paired Macs yet.", style = MaterialTheme.typography.bodySmall)
-            }
+            item { Text("No paired Macs yet.", style = MaterialTheme.typography.bodySmall) }
         } else {
             items(trustedMacs, key = { it.deviceId }) { mac ->
                 OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(mac.displayName, style = MaterialTheme.typography.titleSmall)
                             Text("ID: ${mac.deviceId.take(16)}…", style = MaterialTheme.typography.bodySmall)
                         }
-                        TextButton(onClick = { onRemoveMac(mac) }) {
-                            Text("Forget")
-                        }
+                        TextButton(onClick = { onRemoveMac(mac) }) { Text("Forget") }
                     }
                 }
             }
@@ -444,48 +773,24 @@ private fun DevicesTab(
             Text("Nearby on Wi-Fi", style = MaterialTheme.typography.titleMedium)
         }
         if (discoveredMacs.isEmpty()) {
-            item {
-                Text("Scanning local network (_conduit._tcp)…", style = MaterialTheme.typography.bodySmall)
-            }
+            item { Text("Scanning local network (_conduit._tcp)…", style = MaterialTheme.typography.bodySmall) }
         } else {
             items(discoveredMacs, key = { it.serviceName }) { peer ->
                 OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.padding(12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(peer.serviceName, style = MaterialTheme.typography.titleSmall)
                             Text("${peer.host ?: "resolving"}:${peer.port}", style = MaterialTheme.typography.bodySmall)
                         }
                         if (trustedMacs.isEmpty()) {
-                            OutlinedButton(onClick = onScanQR) {
-                                Text("Pair (QR)")
-                            }
+                            OutlinedButton(onClick = onScanQR) { Text("Pair (QR)") }
                         } else {
-                            Button(onClick = { onConnectPeer(peer) }, enabled = peer.host != null) {
-                                Text("Connect")
-                            }
+                            Button(onClick = { onConnectPeer(peer) }, enabled = peer.host != null) { Text("Connect") }
                         }
                     }
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun RoadmapTab(title: String, description: String) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        verticalArrangement = Arrangement.Center,
-        horizontalAlignment = Alignment.CenterHorizontally
-    ) {
-        Text(title, style = MaterialTheme.typography.titleLarge)
-        Spacer(Modifier.height(8.dp))
-        Text(description, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
@@ -509,10 +814,7 @@ private fun SettingsTab(localDeviceId: String) {
             }
         }
         OutlinedCard(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier.padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Battery Optimization", style = MaterialTheme.typography.titleSmall)
                     Text(
@@ -521,12 +823,8 @@ private fun SettingsTab(localDeviceId: String) {
                     )
                 }
                 TextButton(onClick = {
-                    runCatching {
-                        context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                    }
-                }) {
-                    Text("Configure")
-                }
+                    runCatching { context.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)) }
+                }) { Text("Configure") }
             }
         }
         Text(
@@ -534,4 +832,13 @@ private fun SettingsTab(localDeviceId: String) {
             style = MaterialTheme.typography.bodySmall
         )
     }
+}
+
+private fun formatBytes(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024) return "%.1f KB".format(kb)
+    val mb = kb / 1024.0
+    if (mb < 1024) return "%.1f MB".format(mb)
+    return "%.2f GB".format(mb / 1024.0)
 }

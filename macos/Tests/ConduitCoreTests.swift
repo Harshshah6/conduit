@@ -174,4 +174,53 @@ final class ConduitCoreTests: XCTestCase {
         let secIdentity = store.resolveSecIdentity(for: identity)
         XCTAssertNotNil(secIdentity)
     }
+
+    func testFileChunkPayloadAndDigestVerification() {
+        let payload = Data("Conduit chunk payload bytes".utf8)
+        let chunk = FileChunkPayload(offset: 1_048_576, data: payload)
+        let encoded = chunk.encode()
+        XCTAssertEqual(encoded.count, FileChunkPayload.headerSize + payload.count)
+
+        let decoded = FileChunkPayload.decode(from: encoded)
+        XCTAssertEqual(decoded, chunk)
+        XCTAssertTrue(decoded?.verifyDigest() == true)
+
+        // Tamper 1 byte of data -> digest verification must fail
+        var tampered = encoded
+        tampered[encoded.count - 1] ^= 0xFF
+        let badChunk = FileChunkPayload.decode(from: tampered)
+        XCTAssertFalse(badChunk?.verifyDigest() == true)
+    }
+
+    func testDuplicateFilenameResolutionAndHistoryStores() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let existing = dir.appendingPathComponent("report.pdf")
+        try Data("v1".utf8).write(to: existing)
+
+        XCTAssertNil(FileTransferManager.resolveDestinationURL(directory: dir, fileName: "report.pdf", policy: .skip))
+        XCTAssertEqual(FileTransferManager.resolveDestinationURL(directory: dir, fileName: "report.pdf", policy: .replace), existing)
+        XCTAssertEqual(
+            FileTransferManager.resolveDestinationURL(directory: dir, fileName: "report.pdf", policy: .keepBoth)?.lastPathComponent,
+            "report (2).pdf"
+        )
+
+        let clipStore = ClipboardHistoryStore(storageURL: dir.appendingPathComponent("clip.json"))
+        let item1 = clipStore.insertOrPromote(
+            ClipboardEntry(contentHash: "h1", kind: .url, mimeType: "text/plain", text: "https://example.com", sourceDeviceName: "Mac")
+        )
+        _ = clipStore.insertOrPromote(
+            ClipboardEntry(contentHash: "h2", kind: .text, mimeType: "text/plain", text: "secret", sourceDeviceName: "Android")
+        )
+        clipStore.togglePin(itemId: item1.itemId)
+        clipStore.clear(keepPinned: true)
+
+        let reloaded = ClipboardHistoryStore(storageURL: dir.appendingPathComponent("clip.json")).all()
+        XCTAssertEqual(reloaded.count, 1)
+        XCTAssertEqual(reloaded.first?.text, "https://example.com")
+        XCTAssertTrue(ClipboardSyncManager.looksLikeURL("https://github.com/Harshshah6/conduit"))
+        XCTAssertFalse(ClipboardSyncManager.looksLikeURL("not a url"))
+    }
 }

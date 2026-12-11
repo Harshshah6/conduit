@@ -48,9 +48,19 @@ public final class ConduitLinkManager: ObservableObject {
     @Published public private(set) var pendingPairing: PendingPairingConfirmation?
     @Published public private(set) var lastError: String?
 
+    // Phase 2: Remote Storage Browser
+    @Published public private(set) var currentRemotePath: String = ""
+    @Published public private(set) var remoteFiles: [RemoteFileEntry] = []
+    @Published public private(set) var remoteFilesNotice: String?
+    @Published public private(set) var isLoadingRemoteFiles: Bool = false
+
     public let identityStore: KeychainDeviceIdentityStore
     public let trustedStore: TrustedDeviceStore
     public let adbBridge = ADBBridge()
+    public let fileTransferManager = FileTransferManager()
+    public let clipboardManager = ClipboardSyncManager()
+
+    internal var activeTransportSession: ConduitSession? { activeSession }
 
     private let discoveryService = BonjourDiscoveryService()
     private let usbMonitor = USBDeviceMonitor()
@@ -72,6 +82,8 @@ public final class ConduitLinkManager: ObservableObject {
         self.trustedStore = trustedStore
         self.localDeviceName = Host.current().localizedName ?? "Mac"
         self.trustedDevices = trustedStore.allDevices()
+        self.fileTransferManager.attach(to: self)
+        self.clipboardManager.attach(to: self)
     }
 
     public func bootstrap() {
@@ -318,10 +330,24 @@ public final class ConduitLinkManager: ObservableObject {
     }
 
     public func disconnectActiveDevice() {
+        clipboardManager.setSessionActive(false)
         activeSession?.close()
         activeSession = nil
         activeDevice = nil
+        remoteFiles = []
+        currentRemotePath = ""
+        remoteFilesNotice = nil
         connectionStatus = .disconnected
+    }
+
+    public func browseRemoteDirectory(path: String) {
+        guard let session = activeSession else { return }
+        isLoadingRemoteFiles = true
+        currentRemotePath = path
+        session.sendEnvelope(
+            ConduitEnvelope(type: ConduitMessageType.filesListReq, payload: FilesListReqPayload(path: path)),
+            streamId: 0
+        )
     }
 
     public func refreshUSBDevices() {
@@ -437,9 +463,11 @@ public final class ConduitLinkManager: ObservableObject {
                 case .active:
                     break
                 case .failed(let message):
+                    self.clipboardManager.setSessionActive(false)
                     self.connectionStatus = .error(message)
                     self.activeDevice = nil
                 case .closed:
+                    self.clipboardManager.setSessionActive(false)
                     if case .connected = self.connectionStatus {
                         self.connectionStatus = .disconnected
                     }
@@ -484,6 +512,11 @@ public final class ConduitLinkManager: ObservableObject {
     }
 
     private func handleSessionFrame(_ frame: ConduitFrame, on session: ConduitSession) {
+        if frame.frameType == .fileChunk {
+            fileTransferManager.handleIncomingChunkFrame(frame)
+            return
+        }
+
         guard frame.frameType == .jsonControl,
               let header = try? ConduitCodec.decodeHeader(from: frame.payload) else {
             return
@@ -506,6 +539,8 @@ public final class ConduitLinkManager: ObservableObject {
             self.connectionStatus = .connected(deviceName: p.deviceName, transport: session.transport, rttMs: nil)
             trustedStore.updateLastConnected(deviceId: p.deviceId)
             self.trustedDevices = trustedStore.allDevices()
+            clipboardManager.setSessionActive(true)
+            browseRemoteDirectory(path: "")
 
             if let identity = localIdentity {
                 let ack = SessionHelloAckPayload(
@@ -538,12 +573,41 @@ public final class ConduitLinkManager: ObservableObject {
             self.connectionStatus = .connected(deviceName: p.deviceName, transport: session.transport, rttMs: nil)
             trustedStore.updateLastConnected(deviceId: p.deviceId)
             self.trustedDevices = trustedStore.allDevices()
+            clipboardManager.setSessionActive(true)
+            browseRemoteDirectory(path: "")
 
         case ConduitMessageType.deviceStatus:
             guard let env = try? ConduitCodec.decodeEnvelope(DeviceStatusPayload.self, from: frame.payload),
                   var ctx = activeDevice else { return }
             ctx.status = env.payload
             self.activeDevice = ctx
+
+        case ConduitMessageType.filesListResp:
+            guard let env = try? ConduitCodec.decodeEnvelope(FilesListRespPayload.self, from: frame.payload) else { return }
+            self.isLoadingRemoteFiles = false
+            self.currentRemotePath = env.payload.path
+            self.remoteFiles = env.payload.entries
+            self.remoteFilesNotice = env.payload.notice
+
+        case ConduitMessageType.filesTransferOffer:
+            guard let env = try? ConduitCodec.decodeEnvelope(FileTransferOfferPayload.self, from: frame.payload) else { return }
+            fileTransferManager.handleTransferOffer(env.payload)
+
+        case ConduitMessageType.filesTransferAccept:
+            guard let env = try? ConduitCodec.decodeEnvelope(FileTransferAcceptPayload.self, from: frame.payload) else { return }
+            fileTransferManager.handleTransferAccept(env.payload)
+
+        case ConduitMessageType.filesTransferComplete:
+            guard let env = try? ConduitCodec.decodeEnvelope(FileTransferCompletePayload.self, from: frame.payload) else { return }
+            fileTransferManager.handleTransferComplete(env.payload)
+
+        case ConduitMessageType.filesTransferControl:
+            guard let env = try? ConduitCodec.decodeEnvelope(FileTransferControlPayload.self, from: frame.payload) else { return }
+            fileTransferManager.handleTransferControl(env.payload)
+
+        case ConduitMessageType.clipboardSync:
+            guard let env = try? ConduitCodec.decodeEnvelope(ClipboardSyncPayload.self, from: frame.payload) else { return }
+            clipboardManager.handleIncomingClipboard(env.payload)
 
         default:
             break

@@ -116,6 +116,9 @@ class ConduitLinkService : Service() {
         var activeService: ConduitLinkService? = null
             private set
 
+        private val pendingClipboardTexts = mutableListOf<String>()
+        private val pendingFileUris = mutableListOf<Uri>()
+
         fun start(context: Context) {
             val intent = Intent(context, ConduitLinkService::class.java)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -152,11 +155,23 @@ class ConduitLinkService : Service() {
         }
 
         fun sendFilesToMac(uris: List<Uri>) {
-            activeService?.fileTransferManager?.sendUrisToMac(uris)
+            val svc = activeService
+            if (svc != null && ConduitLinkStateHolder.linkState.value is AndroidLinkState.Connected) {
+                svc.fileTransferManager.sendUrisToMac(uris)
+            } else {
+                synchronized(pendingFileUris) { pendingFileUris.addAll(uris) }
+            }
         }
 
         fun sendSharedClipboard(text: String?, imageUri: Uri?) {
-            activeService?.clipboardManager?.sendSharedTextOrImage(text, imageUri)
+            val svc = activeService
+            if (svc != null && ConduitLinkStateHolder.linkState.value is AndroidLinkState.Connected) {
+                svc.clipboardManager.sendSharedTextOrImage(text, imageUri)
+            } else if (!text.isNullOrBlank()) {
+                synchronized(pendingClipboardTexts) { pendingClipboardTexts.add(text) }
+            } else if (imageUri != null) {
+                synchronized(pendingFileUris) { pendingFileUris.add(imageUri) }
+            }
         }
     }
 
@@ -586,6 +601,19 @@ class ConduitLinkService : Service() {
         trustedMacStore.updateLastConnected(macId)
         ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Connected(macName, macId, transport))
         updateNotification("Connected to $macName")
+
+        val queuedTexts = synchronized(pendingClipboardTexts) {
+            pendingClipboardTexts.toList().also { pendingClipboardTexts.clear() }
+        }
+        for (txt in queuedTexts) {
+            clipboardManager.sendSharedTextOrImage(txt, null)
+        }
+        val queuedUris = synchronized(pendingFileUris) {
+            pendingFileUris.toList().also { pendingFileUris.clear() }
+        }
+        if (queuedUris.isNotEmpty()) {
+            fileTransferManager.sendUrisToMac(queuedUris)
+        }
     }
 
     private fun sendDeviceStatus(output: OutputStream, seq: UInt) {

@@ -96,12 +96,26 @@ class MainActivity : ComponentActivity() {
                 } else {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
+                val isConnected = ConduitLinkStateHolder.linkState.value is AndroidLinkState.Connected
                 if (!sharedText.isNullOrBlank()) {
                     ConduitLinkService.sendSharedClipboard(sharedText, null)
-                    Toast.makeText(this, "Sent shared text to Mac", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        this,
+                        if (isConnected) "Sent shared text to Mac" else "Queued text — will send when connected to Mac",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 } else if (streamUri != null) {
-                    ConduitLinkService.sendFilesToMac(listOf(streamUri))
-                    Toast.makeText(this, "Sending shared file to Mac", Toast.LENGTH_SHORT).show()
+                    val mime = contentResolver.getType(streamUri).orEmpty()
+                    if (mime.startsWith("image/")) {
+                        ConduitLinkService.sendSharedClipboard(null, streamUri)
+                    } else {
+                        ConduitLinkService.sendFilesToMac(listOf(streamUri))
+                    }
+                    Toast.makeText(
+                        this,
+                        if (isConnected) "Sending shared item to Mac" else "Queued — will send when connected to Mac",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
             Intent.ACTION_SEND_MULTIPLE -> {

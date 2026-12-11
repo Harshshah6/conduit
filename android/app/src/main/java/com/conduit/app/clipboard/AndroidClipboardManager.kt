@@ -170,7 +170,10 @@ class AndroidClipboardManager(
             val bytes = runCatching {
                 context.contentResolver.openInputStream(imageUri)?.use { it.readBytes() }
             }.getOrNull() ?: return
-            if (bytes.size > 2 * 1024 * 1024) return
+            if (bytes.size > 2 * 1024 * 1024) {
+                ConduitLinkService.sendFilesToMac(listOf(imageUri))
+                return
+            }
             val hash = bytes.sha256Hex()
             val entry = AndroidClipboardEntry(
                 itemId = UUID.randomUUID().toString().lowercase(),

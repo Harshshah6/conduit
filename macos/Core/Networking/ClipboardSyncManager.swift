@@ -7,6 +7,7 @@ import Foundation
 @MainActor
 public final class ClipboardSyncManager: ObservableObject {
     @Published public private(set) var entries: [ClipboardEntry] = []
+    @Published public private(set) var lastSyncNotice: String?
     @Published public var isSyncEnabled: Bool = true {
         didSet { updateMonitoringState() }
     }
@@ -97,6 +98,7 @@ public final class ClipboardSyncManager: ObservableObject {
         )
         historyStore.insertOrPromote(entry)
         entries = historyStore.all()
+        lastSyncNotice = "Received from \(payload.sourceDeviceName)"
 
         if isSyncEnabled {
             copyToMacPasteboard(entry)

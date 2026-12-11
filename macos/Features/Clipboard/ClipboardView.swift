@@ -42,6 +42,20 @@ public struct ClipboardView: View {
     public var body: some View {
         VStack(spacing: 0) {
             headerControls
+            if let notice = clipboardManager.lastSyncNotice {
+                Divider()
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundColor(.green)
+                    Text(notice)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 6)
+                .background(Color.green.opacity(0.08))
+            }
             Divider()
 
             if filteredEntries.isEmpty {

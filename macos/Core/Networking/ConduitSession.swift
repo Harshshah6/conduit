@@ -41,6 +41,10 @@ public final class ConduitSession: @unchecked Sendable {
                 self.onStateChanged?(.handshaking)
                 self.receiveLoop()
                 self.startHeartbeat()
+            case .waiting(let error):
+                self.stopHeartbeat()
+                self.onStateChanged?(.failed("Connection blocked: \(error.localizedDescription)"))
+                self.connection.cancel()
             case .failed(let error):
                 self.stopHeartbeat()
                 self.onStateChanged?(.failed(error.localizedDescription))

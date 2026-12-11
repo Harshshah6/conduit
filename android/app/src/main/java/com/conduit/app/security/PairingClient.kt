@@ -129,6 +129,17 @@ class PairingClient(
                 if (read <= 0) throw IllegalStateException("Mac closed pairing connection.")
                 decoder.append(buf, 0, read)
                 val frame = decoder.nextFrame() ?: continue
+                if (frame.frameType == ConduitFrameType.HEARTBEAT && frame.payload.decodeToString() == "PING") {
+                    val pong = com.conduit.core.protocol.ConduitFrame(
+                        frameType = ConduitFrameType.HEARTBEAT,
+                        streamId = 0u,
+                        sequenceNo = 0u,
+                        payload = "PONG".encodeToByteArray()
+                    )
+                    state.socket.outputStream.write(pong.encode())
+                    state.socket.outputStream.flush()
+                    continue
+                }
                 if (frame.frameType == ConduitFrameType.JSON_CONTROL) {
                     val header = ConduitCodec.decodeHeader(frame.payload)
                     when (header.type) {

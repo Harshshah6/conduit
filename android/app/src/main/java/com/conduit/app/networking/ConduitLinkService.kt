@@ -293,7 +293,8 @@ class ConduitLinkService : Service() {
                             closeable = client,
                             input = client.inputStream,
                             output = client.outputStream,
-                            transport = transport
+                            transport = transport,
+                            isOutbound = false
                         )
                     }
                 }
@@ -323,7 +324,8 @@ class ConduitLinkService : Service() {
                     closeable = socket,
                     input = socket.inputStream,
                     output = socket.outputStream,
-                    transport = TransportKind.WIFI
+                    transport = TransportKind.WIFI,
+                    isOutbound = true
                 )
             }.onFailure { err ->
                 ConduitLinkStateHolder.updateLinkState(
@@ -337,7 +339,8 @@ class ConduitLinkService : Service() {
         closeable: AutoCloseable,
         input: InputStream,
         output: OutputStream,
-        transport: TransportKind
+        transport: TransportKind,
+        isOutbound: Boolean
     ) {
         activeCloseable?.let { runCatching { it.close() } }
         activeCloseable = closeable
@@ -434,8 +437,10 @@ class ConduitLinkService : Service() {
                 }
             }
         } catch (err: Exception) {
-            val message = err.message ?: "TLS session error"
-            ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Error(message))
+            if (isOutbound || ConduitLinkStateHolder.linkState.value is AndroidLinkState.Connected) {
+                val message = err.message ?: "TLS session error"
+                ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Error(message))
+            }
         } finally {
             runCatching { closeable.close() }
             if (ConduitLinkStateHolder.linkState.value is AndroidLinkState.Connected) {

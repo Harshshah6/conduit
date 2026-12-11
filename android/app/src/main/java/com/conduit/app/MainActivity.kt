@@ -422,8 +422,14 @@ private fun DevicesTab(
                             Text(peer.serviceName, style = MaterialTheme.typography.titleSmall)
                             Text("${peer.host ?: "resolving"}:${peer.port}", style = MaterialTheme.typography.bodySmall)
                         }
-                        Button(onClick = { onConnectPeer(peer) }, enabled = peer.host != null) {
-                            Text("Connect")
+                        if (trustedMacs.isEmpty()) {
+                            OutlinedButton(onClick = onScanQR) {
+                                Text("Pair (QR)")
+                            }
+                        } else {
+                            Button(onClick = { onConnectPeer(peer) }, enabled = peer.host != null) {
+                                Text("Connect")
+                            }
                         }
                     }
                 }

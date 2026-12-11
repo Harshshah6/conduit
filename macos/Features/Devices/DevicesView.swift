@@ -118,8 +118,18 @@ public struct DevicesView: View {
                                 }
                             }
                             Spacer()
-                            Button("Connect") {
-                                linkManager.connect(to: peer)
+                            if isPeerTrusted(peer) {
+                                Button("Connect") {
+                                    linkManager.connect(to: peer)
+                                }
+                                .buttonStyle(.borderedProminent)
+                            } else {
+                                Text("Unpaired")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Button("Pair (QR)") {
+                                    onOpenPairing()
+                                }
                             }
                         }
                         .padding(6)
@@ -160,10 +170,16 @@ public struct DevicesView: View {
                                     .foregroundColor(dev.state == .device ? .secondary : .orange)
                             }
                             Spacer()
-                            Button("Connect USB") {
-                                linkManager.connectViaADB(device: dev)
+                            if linkManager.trustedDevices.isEmpty {
+                                Button("Pair via QR First") {
+                                    onOpenPairing()
+                                }
+                            } else {
+                                Button("Connect USB") {
+                                    linkManager.connectViaADB(device: dev)
+                                }
+                                .disabled(dev.state != .device)
                             }
-                            .disabled(dev.state != .device)
                         }
                         .padding(4)
                     }
@@ -171,6 +187,11 @@ public struct DevicesView: View {
             }
             .padding(6)
         }
+    }
+
+    private func isPeerTrusted(_ peer: DiscoveredBonjourPeer) -> Bool {
+        guard let fp = peer.shortFingerprint, !fp.isEmpty else { return false }
+        return linkManager.trustedDevices.contains { $0.deviceId.hasPrefix(fp) }
     }
 
     private var manualConnectSection: some View {

@@ -4,26 +4,32 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
+import android.util.Base64
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -671,15 +677,33 @@ private fun ClipboardTab(
             items(filtered, key = { it.itemId }) { entry ->
                 OutlinedCard(modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Text(
-                            text = when (entry.kind) {
-                                ClipboardContentKind.IMAGE -> "[Image ${entry.mimeType}]"
-                                else -> entry.text.orEmpty()
-                            },
-                            maxLines = 4,
-                            overflow = TextOverflow.Ellipsis,
-                            style = MaterialTheme.typography.bodyMedium
-                        )
+                        if (entry.kind == ClipboardContentKind.IMAGE && !entry.imageBase64.isNullOrEmpty()) {
+                            val bmp = remember(entry.contentHash) {
+                                runCatching {
+                                    val bytes = Base64.decode(entry.imageBase64, Base64.DEFAULT)
+                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                                }.getOrNull()
+                            }
+                            if (bmp != null) {
+                                Image(
+                                    bitmap = bmp,
+                                    contentDescription = "Clipboard image",
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(max = 180.dp),
+                                    contentScale = ContentScale.Fit
+                                )
+                            } else {
+                                Text("[Image ${entry.mimeType}]", style = MaterialTheme.typography.bodyMedium)
+                            }
+                        } else {
+                            Text(
+                                text = entry.text.orEmpty(),
+                                maxLines = 4,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodyMedium
+                            )
+                        }
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Text(entry.sourceDeviceName, style = MaterialTheme.typography.labelSmall, modifier = Modifier.weight(1f))
                             IconButton(onClick = { onTogglePin(entry.itemId) }) {
@@ -693,7 +717,7 @@ private fun ClipboardTab(
                             }
                             if (isConnected) {
                                 IconButton(onClick = { onPushEntry(entry) }) {
-                                    Icon(Icons.Default.Send, contentDescription = "Send to Mac")
+                                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send to Mac")
                                 }
                             }
                         }

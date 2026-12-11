@@ -5,12 +5,15 @@ import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Base64
+import androidx.core.content.FileProvider
 import com.conduit.app.networking.ConduitLinkService
 import com.conduit.app.security.sha256Hex
 import com.conduit.core.protocol.ClipboardContentKind
@@ -25,6 +28,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.UUID
 
@@ -54,8 +58,13 @@ class AndroidClipboardManager(
     private val context: Context,
     private val sendFrame: (ConduitFrame) -> Unit
 ) {
+    companion object {
+        private const val MAX_INLINE_IMAGE_BYTES = 1_400_000
+    }
+
     private val json = Json { ignoreUnknownKeys = true }
     private val historyFile = File(context.filesDir, "clipboard_history.json")
+    private val imageCacheDir = File(context.filesDir, "clipboard_images").apply { mkdirs() }
     private val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
     private var seqCounter = 1u
     private var lastRemoteHash: String? = null
@@ -107,7 +116,21 @@ class AndroidClipboardManager(
                 clipboard.setPrimaryClip(ClipData.newPlainText("Conduit", text))
             }
             ClipboardContentKind.IMAGE -> {
-                // Save image preview into history; Android clipboard image paste requires FileProvider URI
+                val b64 = entry.imageBase64 ?: return
+                val bytes = runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull() ?: return
+                val ext = if (entry.mimeType.contains("jpeg", ignoreCase = true) || entry.mimeType.contains("jpg", ignoreCase = true)) {
+                    "jpg"
+                } else {
+                    "png"
+                }
+                imageCacheDir.mkdirs()
+                val file = File(imageCacheDir, "${entry.itemId}.$ext")
+                runCatching {
+                    file.writeBytes(bytes)
+                    trimImageCache()
+                    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                    clipboard.setPrimaryClip(ClipData.newUri(context.contentResolver, "Conduit Image", uri))
+                }
             }
         }
     }
@@ -119,6 +142,18 @@ class AndroidClipboardManager(
             if (isSensitive) return false
         }
         val item = clip.getItemAt(0) ?: return false
+
+        // 1. Check image URI first so copied images aren't coerced into "content://..." strings.
+        val uri = item.uri
+        if (uri != null) {
+            val mime = context.contentResolver.getType(uri).orEmpty()
+            val isImageClip = mime.startsWith("image/") || clip.description.hasMimeType("image/*")
+            if (isImageClip) {
+                return encodeAndSendImageUri(uri, force = force)
+            }
+        }
+
+        // 2. Plain text or URL.
         val text = item.coerceToText(context)?.toString()?.trim()?.takeIf { it.isNotEmpty() } ?: return false
         val limited = text.take(262_144)
         val hash = limited.encodeToByteArray().sha256Hex()
@@ -151,6 +186,7 @@ class AndroidClipboardManager(
         if (!text.isNullOrBlank()) {
             val limited = text.trim().take(262_144)
             val hash = limited.encodeToByteArray().sha256Hex()
+            lastSentOrKnownHash = hash
             val kind = if (looksLikeUrl(limited)) ClipboardContentKind.URL else ClipboardContentKind.TEXT
             val entry = AndroidClipboardEntry(
                 itemId = UUID.randomUUID().toString().lowercase(),
@@ -167,25 +203,69 @@ class AndroidClipboardManager(
         }
 
         if (imageUri != null) {
-            val bytes = runCatching {
-                context.contentResolver.openInputStream(imageUri)?.use { it.readBytes() }
-            }.getOrNull() ?: return
-            if (bytes.size > 2 * 1024 * 1024) {
-                ConduitLinkService.sendFilesToMac(listOf(imageUri))
-                return
+            encodeAndSendImageUri(imageUri, force = true)
+        }
+    }
+
+    private fun encodeAndSendImageUri(imageUri: Uri, force: Boolean): Boolean {
+        val encoded = encodeImageUnderLimit(imageUri) ?: return false
+        val (bytes, mimeType) = encoded
+        val hash = bytes.sha256Hex()
+        if (hash == lastRemoteHash && System.currentTimeMillis() - lastRemoteTimeMs < 5000L) {
+            return false
+        }
+        if (!force && hash == lastSentOrKnownHash) {
+            return false
+        }
+        lastSentOrKnownHash = hash
+
+        val deviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+        val entry = AndroidClipboardEntry(
+            itemId = UUID.randomUUID().toString().lowercase(),
+            contentHash = hash,
+            kind = ClipboardContentKind.IMAGE,
+            mimeType = mimeType,
+            imageBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
+            sourceDeviceName = deviceName,
+            createdAtMs = System.currentTimeMillis()
+        )
+        insertOrPromote(entry)
+        sendEntry(entry)
+        return true
+    }
+
+    private fun encodeImageUnderLimit(uri: Uri): Pair<ByteArray, String>? {
+        val rawBytes = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+        }.getOrNull() ?: return null
+
+        val origMime = context.contentResolver.getType(uri) ?: "image/png"
+        if (rawBytes.size <= MAX_INLINE_IMAGE_BYTES && (origMime == "image/png" || origMime == "image/jpeg")) {
+            return rawBytes to origMime
+        }
+
+        // Decode & downscale cleanly to fit inline clipboard frame budget (< 1.4 MiB)
+        val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, boundsOpts)
+        var sampleSize = 1
+        while (maxOf(boundsOpts.outWidth / sampleSize, boundsOpts.outHeight / sampleSize) > 1600) {
+            sampleSize *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val bitmap = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size, decodeOpts) ?: return null
+
+        return try {
+            val out = ByteArrayOutputStream()
+            var quality = 88
+            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
+            while (out.size() > MAX_INLINE_IMAGE_BYTES && quality > 45) {
+                out.reset()
+                quality -= 12
+                bitmap.compress(Bitmap.CompressFormat.JPEG, quality, out)
             }
-            val hash = bytes.sha256Hex()
-            val entry = AndroidClipboardEntry(
-                itemId = UUID.randomUUID().toString().lowercase(),
-                contentHash = hash,
-                kind = ClipboardContentKind.IMAGE,
-                mimeType = context.contentResolver.getType(imageUri) ?: "image/png",
-                imageBase64 = Base64.encodeToString(bytes, Base64.NO_WRAP),
-                sourceDeviceName = deviceName,
-                createdAtMs = System.currentTimeMillis()
-            )
-            insertOrPromote(entry)
-            sendEntry(entry)
+            if (out.size() > MAX_INLINE_IMAGE_BYTES) null else out.toByteArray() to "image/jpeg"
+        } finally {
+            bitmap.recycle()
         }
     }
 
@@ -217,6 +297,11 @@ class AndroidClipboardManager(
 
     fun clearUnpinned() {
         saveHistory(ClipboardStateHolder.entries.value.filter { it.isPinned })
+    }
+
+    private fun trimImageCache() {
+        val files = imageCacheDir.listFiles()?.sortedByDescending { it.lastModified() } ?: return
+        files.drop(40).forEach { it.delete() }
     }
 
     private fun insertOrPromote(entry: AndroidClipboardEntry) {

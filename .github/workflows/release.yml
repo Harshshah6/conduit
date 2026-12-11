@@ -1,0 +1,196 @@
+name: Build and Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional version tag (e.g. v0.2.1) to publish a GitHub Release on manual run"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-macos:
+    name: macOS Universal 2 (x86_64 + arm64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Print Swift and Xcode versions
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Run macOS unit tests
+        working-directory: macos
+        run: swift test
+
+      - name: Build Universal 2 release binary
+        working-directory: macos
+        run: swift build -c release --arch x86_64 --arch arm64
+
+      - name: Package Conduit.app and verify Universal binary
+        working-directory: macos
+        run: |
+          chmod +x scripts/package_app.sh
+          ./scripts/package_app.sh
+          ARCHS="$(lipo -archs .build/Conduit.app/Contents/MacOS/ConduitApp)"
+          echo "Built binary architectures: $ARCHS"
+          if [[ "$ARCHS" != *"x86_64"* || "$ARCHS" != *"arm64"* ]]; then
+            echo "Error: expected both x86_64 and arm64 in Universal binary, got: $ARCHS"
+            exit 1
+          fi
+
+      - name: Create DMG and ZIP archives
+        run: |
+          mkdir -p dist/dmg-staging
+          cp -R macos/.build/Conduit.app dist/dmg-staging/Conduit.app
+          ln -s /Applications dist/dmg-staging/Applications
+
+          for attempt in 1 2 3; do
+            if hdiutil create -volname "Conduit" -srcfolder dist/dmg-staging -ov -format UDZO dist/Conduit-macOS-Universal.dmg; then
+              break
+            fi
+            if [[ "$attempt" -eq 3 ]]; then
+              echo "Error: hdiutil create failed after 3 attempts"
+              exit 1
+            fi
+            sleep 5
+          done
+          rm -rf dist/dmg-staging
+
+          ditto -c -k --sequesterRsrc --keepParent macos/.build/Conduit.app dist/Conduit-macOS-Universal.zip
+          ls -lh dist/
+
+      - name: Upload macOS build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: conduit-macos
+          path: |
+            dist/Conduit-macOS-Universal.dmg
+            dist/Conduit-macOS-Universal.zip
+          if-no-files-found: error
+
+  build-android:
+    name: Android Companion (Play & Direct)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Cache Gradle packages
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Configure Android SDK (API 37.0)
+        run: |
+          SDKMANAGER=""
+          if command -v sdkmanager >/dev/null 2>&1; then
+            SDKMANAGER="$(command -v sdkmanager)"
+          elif [[ -n "${ANDROID_HOME:-}" && -d "$ANDROID_HOME/cmdline-tools" ]]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | sort -r | head -n 1 || true)"
+          fi
+
+          if [[ -z "$SDKMANAGER" ]]; then
+            echo "Error: Android sdkmanager not found (ANDROID_HOME=${ANDROID_HOME:-unset})"
+            exit 1
+          fi
+
+          echo "Using sdkmanager: $SDKMANAGER"
+          (set +o pipefail; yes | "$SDKMANAGER" --licenses >/dev/null || true)
+          "$SDKMANAGER" --install "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
+
+      - name: Run Android unit tests
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew :core:protocol:test :app:testPlayDebugUnitTest --no-daemon
+
+      - name: Build Android APKs (Play & Direct)
+        working-directory: android
+        run: ./gradlew :app:assemblePlayDebug :app:assembleDirectDebug :app:assemblePlayRelease :app:assembleDirectRelease --no-daemon
+
+      - name: Collect Android APK artifacts
+        run: |
+          mkdir -p dist
+          cp android/app/build/outputs/apk/play/debug/app-play-debug.apk dist/Conduit-Android-play-debug.apk
+          cp android/app/build/outputs/apk/direct/debug/app-direct-debug.apk dist/Conduit-Android-direct-debug.apk
+          cp android/app/build/outputs/apk/play/release/app-play-release-unsigned.apk dist/Conduit-Android-play-release-unsigned.apk
+          cp android/app/build/outputs/apk/direct/release/app-direct-release-unsigned.apk dist/Conduit-Android-direct-release-unsigned.apk
+          ls -lh dist/
+
+      - name: Upload Android build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: conduit-android
+          path: dist/Conduit-Android-*.apk
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs:
+      - build-macos
+      - build-android
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download macOS and Android artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: artifacts
+        run: |
+          sha256sum Conduit-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${INPUT_RELEASE_TAG}"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            gh release create "$TAG" artifacts/* --title "Conduit $TAG" --generate-notes
+          else
+            gh release create "$TAG" artifacts/* --target "${GITHUB_SHA}" --title "Conduit $TAG" --generate-notes
+          fi

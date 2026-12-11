@@ -223,4 +223,51 @@ final class ConduitCoreTests: XCTestCase {
         XCTAssertTrue(ClipboardSyncManager.looksLikeURL("https://github.com/Harshshah6/conduit"))
         XCTAssertFalse(ClipboardSyncManager.looksLikeURL("not a url"))
     }
+
+    func testClipboardImageCompressionAndHistory() throws {
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 2400,
+            pixelsHigh: 1200,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ), let tiff = rep.tiffRepresentation else {
+            XCTFail("Failed to build bitmap rep")
+            return
+        }
+
+        guard let (compressed, mime) = ClipboardSyncManager.compressImageData(tiff, isPNG: false, maxBytes: 1_400_000, maxDimension: 1600) else {
+            XCTFail("Expected compressed image output")
+            return
+        }
+        XCTAssertLessThanOrEqual(compressed.count, 1_400_000)
+        XCTAssertTrue(mime == "image/png" || mime == "image/jpeg")
+
+        let decodedRep = NSBitmapImageRep(data: compressed)
+        XCTAssertEqual(decodedRep?.pixelsWide, 1600)
+        XCTAssertEqual(decodedRep?.pixelsHigh, 800)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("conduit-img-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let clipStore = ClipboardHistoryStore(storageURL: dir.appendingPathComponent("clip.json"))
+        let imgEntry = ClipboardEntry(
+            contentHash: ClipboardSyncManager.sha256Hex(compressed),
+            kind: .image,
+            mimeType: mime,
+            imageBase64: compressed.base64EncodedString(),
+            sourceDeviceName: "Mac"
+        )
+        clipStore.insertOrPromote(imgEntry)
+        let reloaded = ClipboardHistoryStore(storageURL: dir.appendingPathComponent("clip.json")).all()
+        XCTAssertEqual(reloaded.count, 1)
+        XCTAssertEqual(reloaded.first?.kind, .image)
+        XCTAssertEqual(reloaded.first?.imageBase64, compressed.base64EncodedString())
+    }
 }

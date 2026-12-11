@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import Foundation
+import UniformTypeIdentifiers
 
 /// Bidirectional Universal Clipboard manager for macOS (`NSPasteboard.general`).
 /// Respects concealed/transient password-manager types and prevents echo loops.
@@ -11,7 +12,7 @@ public final class ClipboardSyncManager: ObservableObject {
     @Published public var isSyncEnabled: Bool = true {
         didSet { updateMonitoringState() }
     }
-    @Published public var maxImageBytes: Int = 2 * 1024 * 1024 // 2 MiB inline limit
+    @Published public var maxImageBytes: Int = 1_400_000 // fits safely inside 4 MiB frame after Base64
 
     public let historyStore: ClipboardHistoryStore
     private weak var linkManager: ConduitLinkManager?
@@ -79,7 +80,15 @@ public final class ClipboardSyncManager: ObservableObject {
             if let b64 = entry.imageBase64,
                let data = Data(base64Encoded: b64),
                let img = NSImage(data: data) {
-                pb.writeObjects([img])
+                // Write both PNG and TIFF representations so ⌘V works in native Cocoa, Finder, and Electron/web apps.
+                if let tiff = img.tiffRepresentation,
+                   let rep = NSBitmapImageRep(data: tiff),
+                   let png = rep.representation(using: .png, properties: [:]) {
+                    pb.setData(png, forType: .png)
+                    pb.setData(tiff, forType: .tiff)
+                } else {
+                    pb.writeObjects([img])
+                }
             }
         }
         lastObservedChangeCount = pb.changeCount
@@ -151,8 +160,25 @@ public final class ClipboardSyncManager: ObservableObject {
         let pb = NSPasteboard.general
         let types = pb.types ?? []
 
-        // Respect password manager concealed/transient flags
         if concealedPasteboardTypes.contains(where: { types.contains($0) }) {
+            return
+        }
+
+        // Check images first (including copied screenshots or image files copied in Finder).
+        if let (imgData, mime) = readPasteboardImageCompressed(pb) {
+            let hash = Self.sha256Hex(imgData)
+            if !force, isRecentRemoteEcho(hash: hash) { return }
+
+            let entry = ClipboardEntry(
+                contentHash: hash,
+                kind: .image,
+                mimeType: mime,
+                imageBase64: imgData.base64EncodedString(),
+                sourceDeviceName: linkManager?.localDeviceName ?? "Mac"
+            )
+            historyStore.insertOrPromote(entry)
+            entries = historyStore.all()
+            pushEntryToPeer(entry)
             return
         }
 
@@ -172,23 +198,6 @@ public final class ClipboardSyncManager: ObservableObject {
             historyStore.insertOrPromote(entry)
             entries = historyStore.all()
             pushEntryToPeer(entry)
-            return
-        }
-
-        if let pngData = readPasteboardImagePNG(pb), pngData.count <= maxImageBytes {
-            let hash = Self.sha256Hex(pngData)
-            if !force, isRecentRemoteEcho(hash: hash) { return }
-
-            let entry = ClipboardEntry(
-                contentHash: hash,
-                kind: .image,
-                mimeType: "image/png",
-                imageBase64: pngData.base64EncodedString(),
-                sourceDeviceName: linkManager?.localDeviceName ?? "Mac"
-            )
-            historyStore.insertOrPromote(entry)
-            entries = historyStore.all()
-            pushEntryToPeer(entry)
         }
     }
 
@@ -196,15 +205,91 @@ public final class ClipboardSyncManager: ObservableObject {
         hash == lastRemoteAppliedHash && Date().timeIntervalSince(lastRemoteAppliedAt) < 5.0
     }
 
-    private func readPasteboardImagePNG(_ pb: NSPasteboard) -> Data? {
-        if let png = pb.data(forType: .png) {
-            return png
+    private func readPasteboardImageCompressed(_ pb: NSPasteboard) -> (Data, String)? {
+        if let png = pb.data(forType: .png),
+           let compressed = Self.compressImageData(png, isPNG: true, maxBytes: maxImageBytes) {
+            return compressed
         }
         if let tiff = pb.data(forType: .tiff),
-           let rep = NSBitmapImageRep(data: tiff) {
-            return rep.representation(using: .png, properties: [:])
+           let compressed = Self.compressImageData(tiff, isPNG: false, maxBytes: maxImageBytes) {
+            return compressed
+        }
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let first = urls.first,
+           let ut = UTType(filenameExtension: first.pathExtension),
+           ut.conforms(to: .image),
+           let data = try? Data(contentsOf: first) {
+            return Self.compressImageData(data, isPNG: ut == .png, maxBytes: maxImageBytes)
         }
         return nil
+    }
+
+    nonisolated public static func compressImageData(
+        _ rawData: Data,
+        isPNG: Bool = false,
+        maxBytes: Int = 1_400_000,
+        maxDimension: CGFloat = 1600
+    ) -> (Data, String)? {
+        if isPNG, rawData.count <= maxBytes {
+            // Still downscale oversized-dimension small-file PNGs only if they exceed maxBytes,
+            // otherwise fast-path small PNGs directly.
+            return (rawData, "image/png")
+        }
+
+        guard let image = NSImage(data: rawData),
+              let rep = downscaledBitmapRep(for: image, maxDimension: maxDimension) else {
+            return nil
+        }
+
+        if let png = rep.representation(using: .png, properties: [:]), png.count <= maxBytes {
+            return (png, "image/png")
+        }
+        for quality in [0.85, 0.7, 0.5] {
+            if let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: quality]),
+               jpg.count <= maxBytes {
+                return (jpg, "image/jpeg")
+            }
+        }
+        return nil
+    }
+
+    nonisolated private static func downscaledBitmapRep(for image: NSImage, maxDimension: CGFloat) -> NSBitmapImageRep? {
+        guard let tiff = image.tiffRepresentation,
+              let srcRep = NSBitmapImageRep(data: tiff) else {
+            return nil
+        }
+        let w = CGFloat(srcRep.pixelsWide)
+        let h = CGFloat(srcRep.pixelsHigh)
+        guard w > 0, h > 0 else { return nil }
+
+        let scale = min(1.0, maxDimension / max(w, h))
+        let targetW = max(1, Int(w * scale))
+        let targetH = max(1, Int(h * scale))
+        if scale >= 1.0 {
+            return srcRep
+        }
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: targetW,
+            pixelsHigh: targetH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return srcRep
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSGraphicsContext.current?.imageInterpolation = .high
+        image.draw(in: NSRect(x: 0, y: 0, width: targetW, height: targetH))
+        NSGraphicsContext.restoreGraphicsState()
+        return rep
     }
 
     nonisolated public static func looksLikeURL(_ text: String) -> Bool {

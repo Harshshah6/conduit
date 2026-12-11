@@ -26,6 +26,8 @@ concurrency:
 jobs:
   build-macos:
     name: macOS Universal 2 (x86_64 + arm64)
+    needs:
+      - build-android
     runs-on: macos-latest
     steps:
       - name: Checkout repository

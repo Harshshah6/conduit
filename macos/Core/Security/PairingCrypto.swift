@@ -96,8 +96,8 @@ public final class EphemeralPairingSession: @unchecked Sendable {
         self.invitation = PairingInvitation(
             version: 1,
             macFingerprintPrefix: String(macIdentity.deviceId.prefix(32)),
-            ephemeralPublicKeyBase64: eph.publicKey.rawRepresentation.base64EncodedString(),
-            nonceBase64: nonceBytes.base64EncodedString(),
+            ephemeralPublicKeyBase64: eph.publicKey.rawRepresentation.base64URLEncodedString(),
+            nonceBase64: nonceBytes.base64URLEncodedString(),
             endpoints: endpoints,
             expiresAtEpochSec: Int64(Date().addingTimeInterval(ttlSeconds).timeIntervalSince1970)
         )
@@ -116,7 +116,7 @@ public final class EphemeralPairingSession: @unchecked Sendable {
             throw PairingCryptoError.invitationExpired
         }
         guard !consumed,
-              let reqNonce = Data(base64Encoded: request.nonceBase64),
+              let reqNonce = Data(base64OrBase64URLEncoded: request.nonceBase64),
               reqNonce == nonce else {
             throw PairingCryptoError.invalidNonce
         }
@@ -132,7 +132,7 @@ public final class EphemeralPairingSession: @unchecked Sendable {
             throw PairingCryptoError.invalidCertificate
         }
 
-        guard let peerEphBytes = Data(base64Encoded: request.ephemeralPublicKeyBase64),
+        guard let peerEphBytes = Data(base64OrBase64URLEncoded: request.ephemeralPublicKeyBase64),
               let peerEphPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: peerEphBytes) else {
             throw PairingCryptoError.invalidURI
         }
@@ -166,7 +166,7 @@ public final class EphemeralPairingSession: @unchecked Sendable {
         macName: String,
         peerEphemeralPublicKeyBase64: String
     ) throws -> PairAcceptPayload {
-        guard let peerEphBytes = Data(base64Encoded: peerEphemeralPublicKeyBase64) else {
+        guard let peerEphBytes = Data(base64OrBase64URLEncoded: peerEphemeralPublicKeyBase64) else {
             throw PairingCryptoError.invalidURI
         }
         let transcript = nonce + macEphemeralPrivateKey.publicKey.rawRepresentation + peerEphBytes
@@ -189,5 +189,25 @@ public final class EphemeralPairingSession: @unchecked Sendable {
         let bytes = derived.withUnsafeBytes { Array($0) }
         let value = (UInt32(bytes[0]) << 24) | (UInt32(bytes[1]) << 16) | (UInt32(bytes[2]) << 8) | UInt32(bytes[3])
         return String(format: "%06d", value % 1_000_000)
+    }
+}
+
+public extension Data {
+    func base64URLEncodedString() -> String {
+        base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    init?(base64OrBase64URLEncoded string: String) {
+        var normalized = string
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = normalized.count % 4
+        if remainder > 0 {
+            normalized.append(String(repeating: "=", count: 4 - remainder))
+        }
+        self.init(base64Encoded: normalized)
     }
 }

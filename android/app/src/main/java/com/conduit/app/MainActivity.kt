@@ -89,6 +89,8 @@ fun ConduitRootScreen() {
     var manualUri by remember { mutableStateOf("") }
     var pairingState by remember { mutableStateOf<PairingVerificationState?>(null) }
     var pairingStatusMessage by remember { mutableStateOf<String?>(null) }
+    var isPairingInProgress by remember { mutableStateOf(false) }
+    var pairingErrorDialog by remember { mutableStateOf<String?>(null) }
 
     val cameraPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -114,10 +116,14 @@ fun ConduitRootScreen() {
     }
 
     fun startPairingWithUri(uri: String) {
+        selectedTab = AndroidTab.Devices
+        isPairingInProgress = true
+        pairingErrorDialog = null
         scope.launch {
             pairingStatusMessage = "Connecting to Mac…"
             runCatching {
                 val verification = pairingClient.initiatePairing(uri)
+                isPairingInProgress = false
                 pairingState = verification
                 pairingStatusMessage = null
                 val paired = pairingClient.awaitMacConfirmation(verification)
@@ -125,8 +131,11 @@ fun ConduitRootScreen() {
                 pairingState = null
                 pairingStatusMessage = "Paired with ${paired.displayName}"
             }.onFailure { err ->
+                isPairingInProgress = false
                 pairingState = null
-                pairingStatusMessage = "Pairing failed: ${err.message}"
+                val msg = err.message ?: err.javaClass.simpleName
+                pairingStatusMessage = "Pairing failed: $msg"
+                pairingErrorDialog = msg
             }
         }
     }
@@ -230,6 +239,33 @@ fun ConduitRootScreen() {
             },
             confirmButton = {
                 TextButton(onClick = { showScanner = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (isPairingInProgress) {
+        AlertDialog(
+            onDismissRequest = { },
+            title = { Text("Pairing with Mac") },
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                    CircularProgressIndicator(modifier = Modifier.size(28.dp))
+                    Text("Connecting to Mac over local network…")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { isPairingInProgress = false }) { Text("Hide") }
+            }
+        )
+    }
+
+    pairingErrorDialog?.let { errorMsg ->
+        AlertDialog(
+            onDismissRequest = { pairingErrorDialog = null },
+            title = { Text("Pairing Failed") },
+            text = { Text(errorMsg) },
+            confirmButton = {
+                TextButton(onClick = { pairingErrorDialog = null }) { Text("OK") }
             }
         )
     }

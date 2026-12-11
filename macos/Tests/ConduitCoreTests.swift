@@ -96,9 +96,9 @@ final class ConduitCoreTests: XCTestCase {
         // Simulate Android side scanning QR and generating PairRequestPayload
         let androidEph = Curve25519.KeyAgreement.PrivateKey()
         let macEphPub = try Curve25519.KeyAgreement.PublicKey(
-            rawRepresentation: XCTUnwrap(Data(base64Encoded: parsed.ephemeralPublicKeyBase64))
+            rawRepresentation: XCTUnwrap(Data(base64OrBase64URLEncoded: parsed.ephemeralPublicKeyBase64))
         )
-        let nonce = try XCTUnwrap(Data(base64Encoded: parsed.nonceBase64))
+        let nonce = try XCTUnwrap(Data(base64OrBase64URLEncoded: parsed.nonceBase64))
         let transcript = nonce + macEphPub.rawRepresentation + androidEph.publicKey.rawRepresentation
         let sig = try androidIdentity.privateKey.signature(for: transcript)
 

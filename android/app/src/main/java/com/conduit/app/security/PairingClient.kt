@@ -3,6 +3,7 @@ package com.conduit.app.security
 import android.net.Uri
 import android.os.Build
 import android.util.Base64
+import android.util.Log
 import com.conduit.core.protocol.ConduitCodec
 import com.conduit.core.protocol.ConduitEnvelope
 import com.conduit.core.protocol.ConduitFrameDecoder
@@ -63,11 +64,25 @@ object PairingURIParser {
         return ParsedPairingInvitation(
             version = version,
             macFingerprintPrefix = fp,
-            ephemeralPublicKey = Base64.decode(epkB64, Base64.DEFAULT),
-            nonce = Base64.decode(nonceB64, Base64.DEFAULT),
+            ephemeralPublicKey = decodeBase64Flexible(epkB64),
+            nonce = decodeBase64Flexible(nonceB64),
             endpoints = endpoints,
             expiresAtEpochSec = exp
         )
+    }
+
+    private fun decodeBase64Flexible(raw: String): ByteArray {
+        // Handle URL-safe Base64 (-, _) as well as legacy query strings where '+' became ' '
+        val normalized = raw.trim()
+            .replace(' ', '+')
+            .replace('-', '+')
+            .replace('_', '/')
+        val padded = when (normalized.length % 4) {
+            2 -> "$normalized=="
+            3 -> "$normalized="
+            else -> normalized
+        }
+        return Base64.decode(padded, Base64.DEFAULT)
     }
 }
 
@@ -75,7 +90,12 @@ class PairingClient(
     private val identityManager: DeviceIdentityManager,
     private val trustedMacStore: TrustedMacStore
 ) {
+    companion object {
+        private const val TAG = "ConduitPairing"
+    }
+
     suspend fun initiatePairing(rawUri: String): PairingVerificationState = withContext(Dispatchers.IO) {
+        Log.i(TAG, "initiatePairing: parsing URI length=${rawUri.length}")
         val invitation = PairingURIParser.parse(rawUri)
         val nowSec = System.currentTimeMillis() / 1000L
         require(nowSec <= invitation.expiresAtEpochSec) { "Pairing QR code has expired." }
@@ -91,7 +111,9 @@ class PairingClient(
         val transcript = invitation.nonce + invitation.ephemeralPublicKey + androidEphPub
         val signatureDer = identityManager.signTranscript(identity, transcript)
 
+        Log.i(TAG, "Connecting to Mac endpoints=${invitation.endpoints}")
         val socket = connectPinnedPairingSocket(invitation)
+        Log.i(TAG, "TLS connected to Mac for pairing; sending pair.request")
         val deviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
         val req = PairRequestPayload(
             deviceId = identity.deviceId,
@@ -203,11 +225,13 @@ class PairingClient(
         var lastError: Exception? = null
         for ((host, port) in invitation.endpoints) {
             try {
+                Log.i(TAG, "Trying pairing endpoint $host:$port")
                 val socket = sslContext.socketFactory.createSocket() as SSLSocket
                 socket.connect(InetSocketAddress(host, port), 2_500)
                 socket.startHandshake()
                 return socket
             } catch (e: Exception) {
+                Log.w(TAG, "Failed pairing endpoint $host:$port: ${e.message}")
                 lastError = e
             }
         }

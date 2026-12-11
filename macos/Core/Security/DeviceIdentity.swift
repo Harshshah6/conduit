@@ -21,25 +21,15 @@ public struct DeviceIdentity: Sendable {
     public func makeSecCertificate() -> SecCertificate? {
         SecCertificateCreateWithData(nil, certificateDER as CFData)
     }
-
-    public func makeSecPrivateKey() -> SecKey? {
-        let attributes: [String: Any] = [
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
-            kSecAttrKeySizeInBits as String: 256
-        ]
-        return SecKeyCreateWithData(privateKey.x963Representation as CFData, attributes as CFDictionary, nil)
-    }
 }
 
 public protocol DeviceIdentityStore: Sendable {
     func loadOrCreateIdentity(deviceName: String) throws -> DeviceIdentity
 }
 
-/// Production identity store using an app-private Keychain (`conduit_v5.keychain-db` with 0600 local unlock)
-/// and an explicit no-prompt ACL so ad-hoc/dev rebuilds sign TLS 1.3 handshakes without password dialogs.
+/// Production identity store using an app-private Keychain (`conduit_v6.keychain-db` with 0600 local unlock)
+/// populated via `SecItemImport(..., accessRef)` so `applications: <null>` holds across ad-hoc/dev rebuilds.
 public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked Sendable {
-    private let keyTag = Data("local.conduit.identity.key.v5".utf8)
     private let storageDirectory: URL
     private let lock = NSLock()
     private var cachedKeychain: SecKeychain?
@@ -54,45 +44,18 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
         let keychain = try openOrCreateAppKeychain()
 
         if let existing = try loadFromDisk() {
-            ensureKeyInAppKeychain(keychain: keychain, identity: existing, label: deviceName)
+            ensureKeyAndCertInAppKeychain(keychain: keychain, identity: existing, label: deviceName)
             return existing
         }
 
-        let access = makeNoPromptAccess()
-        var privateKeyAttrs: [String: Any] = [
-            kSecAttrIsPermanent as String: true,
-            kSecAttrApplicationTag as String: keyTag,
-            kSecAttrLabel as String: "Conduit Device Key (\(deviceName))",
-            kSecAttrIsExtractable as String: true
-        ]
-        if let access {
-            privateKeyAttrs[kSecAttrAccess as String] = access
-        }
-
-        let genAttrs: [String: Any] = [
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeySizeInBits as String: 256,
-            kSecUseKeychain as String: keychain,
-            kSecPrivateKeyAttrs as String: privateKeyAttrs
-        ]
-
-        let cryptoKey: P256.Signing.PrivateKey
-        var err: Unmanaged<CFError>?
-        if let secKey = SecKeyCreateRandomKey(genAttrs as CFDictionary, &err),
-           let x963 = SecKeyCopyExternalRepresentation(secKey, nil) as Data?,
-           let parsed = try? P256.Signing.PrivateKey(x963Representation: x963) {
-            cryptoKey = parsed
-        } else {
-            cryptoKey = P256.Signing.PrivateKey()
-        }
-
+        let cryptoKey = P256.Signing.PrivateKey()
         let certDER = try X509CertificateBuilder.createSelfSignedCertificateDER(
             privateKey: cryptoKey,
             commonName: "Conduit-\(X509CertificateBuilder.spkiFingerprintHex(for: cryptoKey.publicKey).prefix(12))"
         )
         let identity = DeviceIdentity(privateKey: cryptoKey, certificateDER: certDER)
         try saveToDisk(identity)
-        ensureKeyInAppKeychain(keychain: keychain, identity: identity, label: deviceName)
+        ensureKeyAndCertInAppKeychain(keychain: keychain, identity: identity, label: deviceName)
         return identity
     }
 
@@ -136,7 +99,7 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
         }
 
         try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
-        let kcURL = storageDirectory.appendingPathComponent("conduit_v5.keychain-db")
+        let kcURL = storageDirectory.appendingPathComponent("conduit_v6.keychain-db")
         let secretURL = storageDirectory.appendingPathComponent(".kc_secret")
 
         let password: String
@@ -174,7 +137,7 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
         throw NSError(domain: "ConduitIdentity", code: -1, userInfo: [NSLocalizedDescriptionKey: "Unable to open app Keychain"])
     }
 
-    private func ensureKeyInAppKeychain(keychain: SecKeychain, identity: DeviceIdentity, label: String) {
+    private func ensureKeyAndCertInAppKeychain(keychain: SecKeychain, identity: DeviceIdentity, label: String) {
         if resolveSecIdentity(for: identity) != nil {
             return
         }
@@ -194,22 +157,28 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
             _ = SecItemAdd(certAttrs as CFDictionary, nil)
         }
 
-        if let secKey = identity.makeSecPrivateKey() {
-            let pubHash = Data(Insecure.SHA1.hash(data: identity.privateKey.publicKey.x963Representation))
-            var keyAttrs: [String: Any] = [
-                kSecClass as String: kSecClassKey,
-                kSecUseKeychain as String: keychain,
-                kSecValueRef as String: secKey,
-                kSecAttrApplicationTag as String: keyTag,
-                kSecAttrApplicationLabel as String: pubHash,
-                kSecAttrIsPermanent as String: true,
-                kSecAttrLabel as String: "Conduit Device Key (\(label))"
-            ]
-            if let access {
-                keyAttrs[kSecAttrAccess as String] = access
-            }
-            _ = SecItemAdd(keyAttrs as CFDictionary, nil)
+        let sec1 = buildSEC1ECPrivateKeyDER(identity.privateKey)
+        var format = SecExternalFormat.formatOpenSSL
+        var itemType = SecExternalItemType.itemTypePrivateKey
+        var params = SecItemImportExportKeyParameters()
+        params.version = UInt32(SEC_KEY_IMPORT_EXPORT_PARAMS_VERSION)
+        if let access {
+            params.accessRef = Unmanaged.passUnretained(access)
         }
+        var importedItems: CFArray?
+        _ = SecItemImport(sec1 as CFData, nil, &format, &itemType, [], &params, keychain, &importedItems)
+    }
+
+    /// Encodes a CryptoKit P-256 private key into SEC1 ECPrivateKey DER (`RFC 5915`) for `SecItemImport(.formatOpenSSL)`.
+    private func buildSEC1ECPrivateKeyDER(_ key: P256.Signing.PrivateKey) -> Data {
+        let priv = key.rawRepresentation // 32 bytes
+        let pub = key.publicKey.x963Representation // 65 bytes
+        let ver = Data([0x02, 0x01, 0x01])
+        let privOctet = Data([0x04, UInt8(priv.count)]) + priv
+        let oid = Data([0xA0, 0x0A, 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07])
+        let pubBit = Data([0xA1, UInt8(pub.count + 3), 0x03, UInt8(pub.count + 1), 0x00]) + pub
+        let body = ver + privOctet + oid + pubBit
+        return Data([0x30, UInt8(body.count)]) + body
     }
 
     private func loadFromDisk() throws -> DeviceIdentity? {

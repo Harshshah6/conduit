@@ -29,7 +29,8 @@ let package = Package(
             exclude: [
                 "Core",
                 "Tests",
-                "Package.swift"
+                "Package.swift",
+                "scripts"
             ],
             sources: [
                 "App",

@@ -36,185 +36,173 @@ public protocol DeviceIdentityStore: Sendable {
     func loadOrCreateIdentity(deviceName: String) throws -> DeviceIdentity
 }
 
-/// Production identity store backed by macOS Keychain so `SecIdentity` is natively resolved by `Network.framework`.
+/// Production identity store using an app-private Keychain (`conduit.keychain-db` with 0600 local unlock)
+/// so ad-hoc/dev builds resolve `SecIdentity` for TLS 1.3 without triggering login Keychain password prompts.
 public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked Sendable {
-    private let service = "local.conduit.device-identity.v2"
-    private let account = "primary-p256-x963"
-    private let certAccount = "primary-x509-der"
-    private let keyTag = Data("local.conduit.identity.key.v2".utf8)
-    private let fallbackDirectory: URL
+    private let keyTag = Data("local.conduit.identity.key.v4".utf8)
+    private let storageDirectory: URL
+    private let lock = NSLock()
+    private var cachedKeychain: SecKeychain?
 
     public init(appSupportSubdirectory: String = "Conduit") {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        self.fallbackDirectory = base.appendingPathComponent(appSupportSubdirectory, isDirectory: true)
+        self.storageDirectory = base.appendingPathComponent(appSupportSubdirectory, isDirectory: true)
     }
 
     public func loadOrCreateIdentity(deviceName: String) throws -> DeviceIdentity {
-        if let existing = try loadFromKeychain() {
-            ensureIdentityRegisteredInKeychain(existing, label: deviceName)
+        let keychain = try openOrCreateAppKeychain()
+
+        if let existing = try loadFromDisk() {
+            ensureKeyInAppKeychain(keychain: keychain, identity: existing, label: deviceName)
             return existing
         }
-        if let fallback = try loadFromFallbackFile() {
-            ensureIdentityRegisteredInKeychain(fallback, label: deviceName)
-            return fallback
+
+        var access: SecAccess?
+        SecAccessCreate("Conduit" as CFString, nil, &access)
+
+        var privateKeyAttrs: [String: Any] = [
+            kSecAttrIsPermanent as String: true,
+            kSecUseKeychain as String: keychain,
+            kSecAttrApplicationTag as String: keyTag,
+            kSecAttrLabel as String: "Conduit Device Key (\(deviceName))",
+            kSecAttrIsExtractable as String: true
+        ]
+        if let access {
+            privateKeyAttrs[kSecAttrAccess as String] = access
         }
 
-        // Generate a permanent Keychain ECDSA P-256 key when possible so Keychain binds SecKey + SecCertificate into SecIdentity.
-        let newKey: P256.Signing.PrivateKey
-        if let permanentKey = generatePermanentKeychainP256Key(label: "Conduit Device Key (\(deviceName))"),
-           let x963 = SecKeyCopyExternalRepresentation(permanentKey, nil) as Data?,
-           let cryptoKey = try? P256.Signing.PrivateKey(x963Representation: x963) {
-            newKey = cryptoKey
+        let genAttrs: [String: Any] = [
+            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
+            kSecAttrKeySizeInBits as String: 256,
+            kSecUseKeychain as String: keychain,
+            kSecPrivateKeyAttrs as String: privateKeyAttrs
+        ]
+
+        let cryptoKey: P256.Signing.PrivateKey
+        var err: Unmanaged<CFError>?
+        if let secKey = SecKeyCreateRandomKey(genAttrs as CFDictionary, &err),
+           let x963 = SecKeyCopyExternalRepresentation(secKey, nil) as Data?,
+           let parsed = try? P256.Signing.PrivateKey(x963Representation: x963) {
+            cryptoKey = parsed
         } else {
-            newKey = P256.Signing.PrivateKey()
+            cryptoKey = P256.Signing.PrivateKey()
         }
 
         let certDER = try X509CertificateBuilder.createSelfSignedCertificateDER(
-            privateKey: newKey,
-            commonName: "Conduit-\(X509CertificateBuilder.spkiFingerprintHex(for: newKey.publicKey).prefix(12))"
+            privateKey: cryptoKey,
+            commonName: "Conduit-\(X509CertificateBuilder.spkiFingerprintHex(for: cryptoKey.publicKey).prefix(12))"
         )
-        let identity = DeviceIdentity(privateKey: newKey, certificateDER: certDER)
-
-        if !saveToKeychain(identity, label: deviceName) {
-            try saveToFallbackFile(identity)
-        }
+        let identity = DeviceIdentity(privateKey: cryptoKey, certificateDER: certDER)
+        try saveToDisk(identity)
+        ensureKeyInAppKeychain(keychain: keychain, identity: identity, label: deviceName)
         return identity
     }
 
-    /// Resolves a `SecIdentity` from macOS Keychain for TLS 1.3 client/server authentication.
+    /// Resolves a `SecIdentity` from the app-private Keychain for TLS 1.3 client/server authentication.
     public func resolveSecIdentity(for identity: DeviceIdentity) -> SecIdentity? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassIdentity,
-            kSecMatchLimit as String: kSecMatchLimitAll,
-            kSecReturnRef as String: true
-        ]
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let identities = result as? [SecIdentity] else {
+        guard let keychain = try? openOrCreateAppKeychain(),
+              let secCert = identity.makeSecCertificate() else {
             return nil
         }
 
-        for secIdentity in identities {
-            var certRef: SecCertificate?
-            if SecIdentityCopyCertificate(secIdentity, &certRef) == errSecSuccess,
-               let cert = certRef,
-               X509CertificateBuilder.spkiFingerprintHex(for: cert) == identity.deviceId {
-                return secIdentity
-            }
+        var secIdentity: SecIdentity?
+        let status = SecIdentityCreateWithCertificate(keychain, secCert, &secIdentity)
+        if status == errSecSuccess, let secIdentity {
+            return secIdentity
         }
         return nil
     }
 
-    private func generatePermanentKeychainP256Key(label: String) -> SecKey? {
-        // Clean any stale key with the same application tag first.
-        let deleteQuery: [String: Any] = [
-            kSecClass as String: kSecClassKey,
-            kSecAttrApplicationTag as String: keyTag
-        ]
-        SecItemDelete(deleteQuery as CFDictionary)
+    private func openOrCreateAppKeychain() throws -> SecKeychain {
+        lock.lock()
+        defer { lock.unlock() }
 
-        let attributes: [String: Any] = [
-            kSecAttrKeyType as String: kSecAttrKeyTypeECSECPrimeRandom,
-            kSecAttrKeySizeInBits as String: 256,
-            kSecPrivateKeyAttrs as String: [
-                kSecAttrIsPermanent as String: true,
-                kSecAttrApplicationTag as String: keyTag,
-                kSecAttrLabel as String: label,
-                kSecAttrIsExtractable as String: true
-            ]
-        ]
-        var error: Unmanaged<CFError>?
-        return SecKeyCreateRandomKey(attributes as CFDictionary, &error)
-    }
-
-    private func loadFromKeychain() throws -> DeviceIdentity? {
-        guard let keyData = readGenericPassword(account: account),
-              let certData = readGenericPassword(account: certAccount),
-              let privateKey = try? P256.Signing.PrivateKey(x963Representation: keyData) else {
-            return nil
+        if let cachedKeychain {
+            return cachedKeychain
         }
-        return DeviceIdentity(privateKey: privateKey, certificateDER: certData)
-    }
 
-    private func saveToKeychain(_ identity: DeviceIdentity, label: String) -> Bool {
-        let keySaved = writeGenericPassword(identity.privateKey.x963Representation, account: account)
-        let certSaved = writeGenericPassword(identity.certificateDER, account: certAccount)
-        if keySaved && certSaved {
-            ensureIdentityRegisteredInKeychain(identity, label: label)
-            return true
+        try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        let kcURL = storageDirectory.appendingPathComponent("conduit_v4.keychain-db")
+        let secretURL = storageDirectory.appendingPathComponent(".kc_secret")
+
+        let password: String
+        if FileManager.default.fileExists(atPath: secretURL.path),
+           let existing = try? String(contentsOf: secretURL, encoding: .utf8),
+           !existing.isEmpty {
+            password = existing
+        } else {
+            var bytes = [UInt8](repeating: 0, count: 24)
+            _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+            password = Data(bytes).base64EncodedString()
+            try password.write(to: secretURL, atomically: true, encoding: .utf8)
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: secretURL.path)
         }
-        return false
+
+        let pwData = Data(password.utf8)
+        var kc: SecKeychain?
+        if FileManager.default.fileExists(atPath: kcURL.path) {
+            _ = SecKeychainOpen(kcURL.path, &kc)
+        } else {
+            _ = pwData.withUnsafeBytes { raw in
+                SecKeychainCreate(kcURL.path, UInt32(pwData.count), raw.baseAddress, false, nil, &kc)
+            }
+            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: kcURL.path)
+        }
+
+        if let kc {
+            _ = pwData.withUnsafeBytes { raw in
+                SecKeychainUnlock(kc, UInt32(pwData.count), raw.baseAddress, true)
+            }
+            cachedKeychain = kc
+            return kc
+        }
+
+        throw NSError(domain: "ConduitIdentity", code: -1, userInfo: [NSLocalizedDescriptionKey: "Unable to open app Keychain"])
     }
 
-    private func ensureIdentityRegisteredInKeychain(_ identity: DeviceIdentity, label: String) {
+    private func ensureKeyInAppKeychain(keychain: SecKeychain, identity: DeviceIdentity, label: String) {
         if resolveSecIdentity(for: identity) != nil {
             return
         }
 
-        // Ensure certificate is added to login Keychain with matching public key hash.
+        var access: SecAccess?
+        SecAccessCreate("Conduit" as CFString, nil, &access)
+
         if let secCert = identity.makeSecCertificate() {
-            let certAttrs: [String: Any] = [
+            var certAttrs: [String: Any] = [
                 kSecClass as String: kSecClassCertificate,
+                kSecUseKeychain as String: keychain,
                 kSecValueRef as String: secCert,
                 kSecAttrLabel as String: "Conduit Device Cert (\(label))"
             ]
+            if let access {
+                certAttrs[kSecAttrAccess as String] = access
+            }
             _ = SecItemAdd(certAttrs as CFDictionary, nil)
         }
 
-        if resolveSecIdentity(for: identity) != nil {
-            return
-        }
-
-        // If the private key wasn't already permanent in Keychain, import it with matching application label (SHA-1 of X963 pubkey).
         if let secKey = identity.makeSecPrivateKey() {
             let pubHash = Data(Insecure.SHA1.hash(data: identity.privateKey.publicKey.x963Representation))
-            let keyAttrs: [String: Any] = [
+            var keyAttrs: [String: Any] = [
                 kSecClass as String: kSecClassKey,
+                kSecUseKeychain as String: keychain,
                 kSecValueRef as String: secKey,
                 kSecAttrApplicationTag as String: keyTag,
                 kSecAttrApplicationLabel as String: pubHash,
                 kSecAttrIsPermanent as String: true,
                 kSecAttrLabel as String: "Conduit Device Key (\(label))"
             ]
+            if let access {
+                keyAttrs[kSecAttrAccess as String] = access
+            }
             _ = SecItemAdd(keyAttrs as CFDictionary, nil)
         }
     }
 
-    private func readGenericPassword(account: String) -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        guard status == errSecSuccess else { return nil }
-        return item as? Data
-    }
-
-    private func writeGenericPassword(_ data: Data, account: String) -> Bool {
-        let deleteQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account
-        ]
-        SecItemDelete(deleteQuery as CFDictionary)
-
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        ]
-        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
-    }
-
-    private func loadFromFallbackFile() throws -> DeviceIdentity? {
-        let keyURL = fallbackDirectory.appendingPathComponent("identity.x963")
-        let certURL = fallbackDirectory.appendingPathComponent("identity.der")
+    private func loadFromDisk() throws -> DeviceIdentity? {
+        let keyURL = storageDirectory.appendingPathComponent("identity_v4.x963")
+        let certURL = storageDirectory.appendingPathComponent("identity_v4.der")
         guard FileManager.default.fileExists(atPath: keyURL.path),
               FileManager.default.fileExists(atPath: certURL.path) else {
             return nil
@@ -225,10 +213,10 @@ public final class KeychainDeviceIdentityStore: DeviceIdentityStore, @unchecked 
         return DeviceIdentity(privateKey: privateKey, certificateDER: certData)
     }
 
-    private func saveToFallbackFile(_ identity: DeviceIdentity) throws {
-        try FileManager.default.createDirectory(at: fallbackDirectory, withIntermediateDirectories: true)
-        let keyURL = fallbackDirectory.appendingPathComponent("identity.x963")
-        let certURL = fallbackDirectory.appendingPathComponent("identity.der")
+    private func saveToDisk(_ identity: DeviceIdentity) throws {
+        try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+        let keyURL = storageDirectory.appendingPathComponent("identity_v4.x963")
+        let certURL = storageDirectory.appendingPathComponent("identity_v4.der")
         try identity.privateKey.x963Representation.write(to: keyURL, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: keyURL.path)
         try identity.certificateDER.write(to: certURL, options: .atomic)

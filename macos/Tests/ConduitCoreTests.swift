@@ -162,4 +162,16 @@ final class ConduitCoreTests: XCTestCase {
         XCTAssertEqual(parsed[1].state, .unauthorized)
         XCTAssertEqual(parsed[2].state, .offline)
     }
+
+    func testAppPrivateKeychainResolvesSecIdentity() throws {
+        let sub = "ConduitTest-\(UUID().uuidString)"
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let testDir = appSupport.appendingPathComponent(sub, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: testDir) }
+
+        let store = KeychainDeviceIdentityStore(appSupportSubdirectory: sub)
+        let identity = try store.loadOrCreateIdentity(deviceName: "UnitTestMac")
+        let secIdentity = store.resolveSecIdentity(for: identity)
+        XCTAssertNotNil(secIdentity)
+    }
 }

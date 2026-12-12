@@ -103,4 +103,53 @@ class ConduitProtocolTest {
         tampered[tampered.lastIndex] = (tampered[tampered.lastIndex].toInt() xor 0xFF).toByte()
         assertFalse(FileChunkPayload.decode(tampered)!!.verifyDigest())
     }
+
+    @Test
+    fun phase3NotificationsPhotosMessagesRoundtrip() {
+        val notif = NotificationPostPayload(
+            notifKey = "0|com.example|1",
+            packageName = "com.example",
+            appName = "Example",
+            title = "Alex",
+            text = "Lunch?",
+            timestampMs = 1797000000000L,
+            actions = listOf(NotificationActionItem("act_0", "Reply", hasRemoteInput = true, replyLabel = "Reply"))
+        )
+        val notifFrame = ConduitCodec.encodeFrame(ConduitEnvelope(type = ConduitMessageType.NOTIFICATIONS_POST, payload = notif))
+        val notifHeader = ConduitCodec.decodeHeader(notifFrame.payload)
+        assertEquals(notif, ConduitCodec.decodePayload<NotificationPostPayload>(notifHeader))
+
+        val photos = PhotosQueryRespPayload(
+            offset = 0,
+            totalCount = 1,
+            hasMore = false,
+            permissionGranted = true,
+            items = listOf(
+                RemotePhotoItem(
+                    mediaId = 99L,
+                    fileName = "IMG_0099.jpg",
+                    remotePath = "content://media/external/images/media/99",
+                    mimeType = "image/jpeg",
+                    isVideo = false,
+                    width = 4032,
+                    height = 3024,
+                    sizeBytes = 2_400_000L,
+                    dateTakenMs = 1797000000000L,
+                    bucketName = "Camera"
+                )
+            )
+        )
+        val photosFrame = ConduitCodec.encodeFrame(ConduitEnvelope(type = ConduitMessageType.PHOTOS_QUERY_RESP, payload = photos))
+        val photosHeader = ConduitCodec.decodeHeader(photosFrame.payload)
+        assertEquals(photos, ConduitCodec.decodePayload<PhotosQueryRespPayload>(photosHeader))
+
+        val sms = MessagesThreadsRespPayload(
+            threads = listOf(SmsThreadSummary(10L, "+15551234567", "Alex", "On my way", 1797000000000L, 1)),
+            permissionGranted = true,
+            canSend = true
+        )
+        val smsFrame = ConduitCodec.encodeFrame(ConduitEnvelope(type = ConduitMessageType.MESSAGES_THREADS_RESP, payload = sms))
+        val smsHeader = ConduitCodec.decodeHeader(smsFrame.payload)
+        assertEquals(sms, ConduitCodec.decodePayload<MessagesThreadsRespPayload>(smsHeader))
+    }
 }

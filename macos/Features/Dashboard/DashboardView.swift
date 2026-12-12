@@ -6,6 +6,7 @@ public struct DashboardView: View {
     @ObservedObject var linkManager: ConduitLinkManager
     @ObservedObject var transferManager: FileTransferManager
     @ObservedObject var clipboardManager: ClipboardSyncManager
+    @ObservedObject var notificationManager: NotificationSyncManager
 
     let onOpenPairing: () -> Void
     let onOpenDevices: () -> Void
@@ -20,6 +21,7 @@ public struct DashboardView: View {
         self.linkManager = linkManager
         self.transferManager = linkManager.fileTransferManager
         self.clipboardManager = linkManager.clipboardManager
+        self.notificationManager = linkManager.notificationManager
         self.onOpenPairing = onOpenPairing
         self.onOpenDevices = onOpenDevices
         self.onSelectSection = onSelectSection
@@ -41,6 +43,8 @@ public struct DashboardView: View {
                     recentTransfersBox
                     recentClipboardBox
                 }
+
+                recentNotificationsBox
 
                 if let error = linkManager.lastError {
                     Label(error, systemImage: "exclamationmark.triangle.fill")
@@ -218,6 +222,45 @@ public struct DashboardView: View {
                                 clipboardManager.copyToMacPasteboard(entry)
                             } label: {
                                 Image(systemName: "doc.on.doc")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+                .padding(6)
+            }
+        }
+    }
+
+    private var recentNotificationsBox: some View {
+        GroupBox("Recent Notifications") {
+            let recent = Array(notificationManager.notifications.prefix(5))
+            if recent.isEmpty {
+                Text("No mirrored notifications yet.")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+            } else {
+                VStack(spacing: 8) {
+                    ForEach(recent) { item in
+                        HStack {
+                            Image(systemName: "bell.badge")
+                                .foregroundColor(.accentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(item.appName): \(item.title)")
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                if !item.text.isEmpty {
+                                    Text(item.text)
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            Button("Open") {
+                                onSelectSection(.notifications)
                             }
                             .buttonStyle(.borderless)
                         }

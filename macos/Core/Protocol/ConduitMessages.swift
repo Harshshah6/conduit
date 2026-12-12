@@ -80,6 +80,28 @@ public enum ConduitMessageType {
 
     // Phase 2: Universal Clipboard
     public static let clipboardSync = "clipboard.sync"
+
+    // Phase 3: Notifications, Photos, SMS
+    public static let notificationsPost = "notifications.post"
+    public static let notificationsRemoved = "notifications.removed"
+    public static let notificationsIconReq = "notifications.icon_req"
+    public static let notificationsIconResp = "notifications.icon_resp"
+    public static let notificationsDismiss = "notifications.dismiss"
+    public static let notificationsAction = "notifications.action"
+    public static let notificationsFilterSync = "notifications.filter_sync"
+
+    public static let photosQueryReq = "photos.query_req"
+    public static let photosQueryResp = "photos.query_resp"
+    public static let photosThumbReq = "photos.thumb_req"
+    public static let photosThumbResp = "photos.thumb_resp"
+
+    public static let messagesThreadsReq = "messages.threads_req"
+    public static let messagesThreadsResp = "messages.threads_resp"
+    public static let messagesThreadDetailReq = "messages.thread_detail_req"
+    public static let messagesThreadDetailResp = "messages.thread_detail_resp"
+    public static let messagesSendReq = "messages.send_req"
+    public static let messagesSendResp = "messages.send_resp"
+    public static let messagesIncoming = "messages.incoming"
 }
 
 public enum TransportKind: String, Codable, Sendable {
@@ -475,6 +497,426 @@ public struct ClipboardSyncPayload: Codable, Equatable, Sendable {
         self.imageBase64 = imageBase64
         self.sourceDeviceName = sourceDeviceName
         self.createdAtMs = createdAtMs
+    }
+}
+
+// MARK: - Phase 3: Notifications, Photos, SMS
+
+public struct NotificationActionItem: Codable, Equatable, Hashable, Identifiable, Sendable {
+    public var id: String { actionId }
+    public let actionId: String
+    public let title: String
+    public let hasRemoteInput: Bool
+    public let replyLabel: String?
+
+    public init(actionId: String, title: String, hasRemoteInput: Bool = false, replyLabel: String? = nil) {
+        self.actionId = actionId
+        self.title = title
+        self.hasRemoteInput = hasRemoteInput
+        self.replyLabel = replyLabel
+    }
+}
+
+public struct NotificationPostPayload: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { notifKey }
+    public let notifKey: String
+    public let packageName: String
+    public let appName: String
+    public let title: String
+    public let text: String
+    public let subText: String?
+    public let timestampMs: Int64
+    public let canDismiss: Bool
+    public let isOngoing: Bool
+    public let category: String?
+    public let iconHash: String?
+    public let actions: [NotificationActionItem]
+
+    public init(
+        notifKey: String,
+        packageName: String,
+        appName: String,
+        title: String,
+        text: String,
+        subText: String? = nil,
+        timestampMs: Int64,
+        canDismiss: Bool = true,
+        isOngoing: Bool = false,
+        category: String? = nil,
+        iconHash: String? = nil,
+        actions: [NotificationActionItem] = []
+    ) {
+        self.notifKey = notifKey
+        self.packageName = packageName
+        self.appName = appName
+        self.title = title
+        self.text = text
+        self.subText = subText
+        self.timestampMs = timestampMs
+        self.canDismiss = canDismiss
+        self.isOngoing = isOngoing
+        self.category = category
+        self.iconHash = iconHash
+        self.actions = actions
+    }
+}
+
+public struct NotificationRemovedPayload: Codable, Equatable, Sendable {
+    public let notifKey: String
+
+    public init(notifKey: String) {
+        self.notifKey = notifKey
+    }
+}
+
+public struct NotificationIconReqPayload: Codable, Equatable, Sendable {
+    public let packageName: String
+    public let iconHash: String?
+
+    public init(packageName: String, iconHash: String? = nil) {
+        self.packageName = packageName
+        self.iconHash = iconHash
+    }
+}
+
+public struct NotificationIconRespPayload: Codable, Equatable, Sendable {
+    public let packageName: String
+    public let iconHash: String
+    public let iconPngBase64: String?
+
+    public init(packageName: String, iconHash: String, iconPngBase64: String? = nil) {
+        self.packageName = packageName
+        self.iconHash = iconHash
+        self.iconPngBase64 = iconPngBase64
+    }
+}
+
+public struct NotificationDismissPayload: Codable, Equatable, Sendable {
+    public let notifKey: String
+
+    public init(notifKey: String) {
+        self.notifKey = notifKey
+    }
+}
+
+public struct NotificationActionReqPayload: Codable, Equatable, Sendable {
+    public let notifKey: String
+    public let actionId: String
+    public let inlineReplyText: String?
+
+    public init(notifKey: String, actionId: String, inlineReplyText: String? = nil) {
+        self.notifKey = notifKey
+        self.actionId = actionId
+        self.inlineReplyText = inlineReplyText
+    }
+}
+
+public struct NotificationAppFilterItem: Codable, Equatable, Identifiable, Sendable {
+    public var id: String { packageName }
+    public let packageName: String
+    public let appName: String
+    public let excluded: Bool
+
+    public init(packageName: String, appName: String, excluded: Bool) {
+        self.packageName = packageName
+        self.appName = appName
+        self.excluded = excluded
+    }
+}
+
+public struct NotificationFilterSyncPayload: Codable, Equatable, Sendable {
+    public let excludedPackages: [String]
+    public let syncOngoing: Bool
+    public let apps: [NotificationAppFilterItem]
+    public let listenerEnabled: Bool
+
+    public init(
+        excludedPackages: [String],
+        syncOngoing: Bool = false,
+        apps: [NotificationAppFilterItem] = [],
+        listenerEnabled: Bool = true
+    ) {
+        self.excludedPackages = excludedPackages
+        self.syncOngoing = syncOngoing
+        self.apps = apps
+        self.listenerEnabled = listenerEnabled
+    }
+}
+
+public enum PhotoMediaFilter: String, Codable, CaseIterable, Sendable {
+    case all
+    case image
+    case video
+}
+
+public struct PhotosQueryReqPayload: Codable, Equatable, Sendable {
+    public let offset: Int
+    public let limit: Int
+    public let mediaType: PhotoMediaFilter
+    public let sortDescending: Bool
+
+    public init(
+        offset: Int = 0,
+        limit: Int = 60,
+        mediaType: PhotoMediaFilter = .all,
+        sortDescending: Bool = true
+    ) {
+        self.offset = offset
+        self.limit = limit
+        self.mediaType = mediaType
+        self.sortDescending = sortDescending
+    }
+}
+
+public struct RemotePhotoItem: Codable, Equatable, Identifiable, Hashable, Sendable {
+    public var id: Int64 { mediaId }
+    public let mediaId: Int64
+    public let fileName: String
+    public let remotePath: String
+    public let mimeType: String
+    public let isVideo: Bool
+    public let width: Int
+    public let height: Int
+    public let durationMs: Int64?
+    public let sizeBytes: Int64
+    public let dateTakenMs: Int64
+    public let bucketName: String?
+
+    public init(
+        mediaId: Int64,
+        fileName: String,
+        remotePath: String,
+        mimeType: String,
+        isVideo: Bool,
+        width: Int,
+        height: Int,
+        durationMs: Int64? = nil,
+        sizeBytes: Int64,
+        dateTakenMs: Int64,
+        bucketName: String? = nil
+    ) {
+        self.mediaId = mediaId
+        self.fileName = fileName
+        self.remotePath = remotePath
+        self.mimeType = mimeType
+        self.isVideo = isVideo
+        self.width = width
+        self.height = height
+        self.durationMs = durationMs
+        self.sizeBytes = sizeBytes
+        self.dateTakenMs = dateTakenMs
+        self.bucketName = bucketName
+    }
+}
+
+public struct PhotosQueryRespPayload: Codable, Equatable, Sendable {
+    public let offset: Int
+    public let totalCount: Int
+    public let hasMore: Bool
+    public let permissionGranted: Bool
+    public let items: [RemotePhotoItem]
+    public let notice: String?
+
+    public init(
+        offset: Int,
+        totalCount: Int,
+        hasMore: Bool,
+        permissionGranted: Bool,
+        items: [RemotePhotoItem],
+        notice: String? = nil
+    ) {
+        self.offset = offset
+        self.totalCount = totalCount
+        self.hasMore = hasMore
+        self.permissionGranted = permissionGranted
+        self.items = items
+        self.notice = notice
+    }
+}
+
+public struct PhotosThumbReqPayload: Codable, Equatable, Sendable {
+    public let mediaIds: [Int64]
+    public let sizePx: Int
+
+    public init(mediaIds: [Int64], sizePx: Int = 256) {
+        self.mediaIds = mediaIds
+        self.sizePx = sizePx
+    }
+}
+
+public struct RemotePhotoThumbnail: Codable, Equatable, Sendable {
+    public let mediaId: Int64
+    public let mimeType: String
+    public let dataBase64: String
+
+    public init(mediaId: Int64, mimeType: String, dataBase64: String) {
+        self.mediaId = mediaId
+        self.mimeType = mimeType
+        self.dataBase64 = dataBase64
+    }
+}
+
+public struct PhotosThumbRespPayload: Codable, Equatable, Sendable {
+    public let thumbnails: [RemotePhotoThumbnail]
+
+    public init(thumbnails: [RemotePhotoThumbnail]) {
+        self.thumbnails = thumbnails
+    }
+}
+
+public struct SmsThreadSummary: Codable, Equatable, Identifiable, Hashable, Sendable {
+    public var id: Int64 { threadId }
+    public let threadId: Int64
+    public let address: String
+    public let displayName: String?
+    public let snippet: String
+    public let timestampMs: Int64
+    public let unreadCount: Int
+
+    public init(
+        threadId: Int64,
+        address: String,
+        displayName: String? = nil,
+        snippet: String,
+        timestampMs: Int64,
+        unreadCount: Int = 0
+    ) {
+        self.threadId = threadId
+        self.address = address
+        self.displayName = displayName
+        self.snippet = snippet
+        self.timestampMs = timestampMs
+        self.unreadCount = unreadCount
+    }
+}
+
+public struct SmsMessageItem: Codable, Equatable, Identifiable, Hashable, Sendable {
+    public var id: Int64 { messageId }
+    public let messageId: Int64
+    public let threadId: Int64
+    public let address: String
+    public let displayName: String?
+    public let body: String
+    public let isIncoming: Bool
+    public let timestampMs: Int64
+    public let read: Bool
+
+    public init(
+        messageId: Int64,
+        threadId: Int64,
+        address: String,
+        displayName: String? = nil,
+        body: String,
+        isIncoming: Bool,
+        timestampMs: Int64,
+        read: Bool = true
+    ) {
+        self.messageId = messageId
+        self.threadId = threadId
+        self.address = address
+        self.displayName = displayName
+        self.body = body
+        self.isIncoming = isIncoming
+        self.timestampMs = timestampMs
+        self.read = read
+    }
+}
+
+public struct MessagesThreadsReqPayload: Codable, Equatable, Sendable {
+    public let offset: Int
+    public let limit: Int
+    public let query: String?
+
+    public init(offset: Int = 0, limit: Int = 40, query: String? = nil) {
+        self.offset = offset
+        self.limit = limit
+        self.query = query
+    }
+}
+
+public struct MessagesThreadsRespPayload: Codable, Equatable, Sendable {
+    public let threads: [SmsThreadSummary]
+    public let permissionGranted: Bool
+    public let canSend: Bool
+    public let notice: String?
+
+    public init(
+        threads: [SmsThreadSummary],
+        permissionGranted: Bool,
+        canSend: Bool,
+        notice: String? = nil
+    ) {
+        self.threads = threads
+        self.permissionGranted = permissionGranted
+        self.canSend = canSend
+        self.notice = notice
+    }
+}
+
+public struct MessagesThreadDetailReqPayload: Codable, Equatable, Sendable {
+    public let threadId: Int64
+    public let address: String
+    public let limit: Int
+
+    public init(threadId: Int64, address: String, limit: Int = 80) {
+        self.threadId = threadId
+        self.address = address
+        self.limit = limit
+    }
+}
+
+public struct MessagesThreadDetailRespPayload: Codable, Equatable, Sendable {
+    public let threadId: Int64
+    public let address: String
+    public let messages: [SmsMessageItem]
+    public let notice: String?
+
+    public init(threadId: Int64, address: String, messages: [SmsMessageItem], notice: String? = nil) {
+        self.threadId = threadId
+        self.address = address
+        self.messages = messages
+        self.notice = notice
+    }
+}
+
+public struct MessagesSendReqPayload: Codable, Equatable, Sendable {
+    public let address: String
+    public let body: String
+    public let clientMessageId: String
+
+    public init(address: String, body: String, clientMessageId: String = UUID().uuidString.lowercased()) {
+        self.address = address
+        self.body = body
+        self.clientMessageId = clientMessageId
+    }
+}
+
+public struct MessagesSendRespPayload: Codable, Equatable, Sendable {
+    public let clientMessageId: String
+    public let success: Bool
+    public let errorMessage: String?
+    public let message: SmsMessageItem?
+
+    public init(
+        clientMessageId: String,
+        success: Bool,
+        errorMessage: String? = nil,
+        message: SmsMessageItem? = nil
+    ) {
+        self.clientMessageId = clientMessageId
+        self.success = success
+        self.errorMessage = errorMessage
+        self.message = message
+    }
+}
+
+public struct MessagesIncomingPayload: Codable, Equatable, Sendable {
+    public let message: SmsMessageItem
+    public let thread: SmsThreadSummary
+
+    public init(message: SmsMessageItem, thread: SmsThreadSummary) {
+        self.message = message
+        self.thread = thread
     }
 }
 

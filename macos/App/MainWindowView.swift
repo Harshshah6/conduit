@@ -157,6 +157,12 @@ public struct MainWindowView: View {
             )
         case .files:
             FilesView(linkManager: linkManager)
+        case .photos:
+            PhotosView(linkManager: linkManager)
+        case .notifications:
+            NotificationsView(linkManager: linkManager)
+        case .messages:
+            MessagesView(linkManager: linkManager)
         case .clipboard:
             ClipboardView(linkManager: linkManager)
         case .settings:

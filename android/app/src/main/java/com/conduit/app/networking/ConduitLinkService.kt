@@ -21,6 +21,10 @@ import com.conduit.app.MainActivity
 import com.conduit.app.clipboard.AndroidClipboardManager
 import com.conduit.app.clipboard.ClipboardTrampolineActivity
 import com.conduit.app.files.AndroidFileTransferManager
+import com.conduit.app.messages.AndroidSmsManager
+import com.conduit.app.messages.SmsSyncBridge
+import com.conduit.app.notifications.NotificationSyncBridge
+import com.conduit.app.photos.AndroidPhotoLibraryManager
 import com.conduit.app.security.DeviceIdentityManager
 import com.conduit.app.security.LocalDeviceIdentity
 import com.conduit.app.security.TrustedMacStore
@@ -39,6 +43,19 @@ import com.conduit.core.protocol.FileTransferCompletePayload
 import com.conduit.core.protocol.FileTransferControlPayload
 import com.conduit.core.protocol.FileTransferOfferPayload
 import com.conduit.core.protocol.FilesListReqPayload
+import com.conduit.core.protocol.MessagesIncomingPayload
+import com.conduit.core.protocol.MessagesSendReqPayload
+import com.conduit.core.protocol.MessagesThreadDetailReqPayload
+import com.conduit.core.protocol.MessagesThreadsReqPayload
+import com.conduit.core.protocol.NotificationActionReqPayload
+import com.conduit.core.protocol.NotificationDismissPayload
+import com.conduit.core.protocol.NotificationFilterSyncPayload
+import com.conduit.core.protocol.NotificationIconReqPayload
+import com.conduit.core.protocol.NotificationIconRespPayload
+import com.conduit.core.protocol.NotificationPostPayload
+import com.conduit.core.protocol.NotificationRemovedPayload
+import com.conduit.core.protocol.PhotosQueryReqPayload
+import com.conduit.core.protocol.PhotosThumbReqPayload
 import com.conduit.core.protocol.SessionHelloAckPayload
 import com.conduit.core.protocol.SessionHelloPayload
 import com.conduit.core.protocol.TransportKind
@@ -183,6 +200,12 @@ class ConduitLinkService : Service() {
         private set
     lateinit var clipboardManager: AndroidClipboardManager
         private set
+    lateinit var photoLibraryManager: AndroidPhotoLibraryManager
+        private set
+    lateinit var smsManager: AndroidSmsManager
+        private set
+
+    private var outgoingSeq: UInt = 1u
 
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
@@ -206,6 +229,29 @@ class ConduitLinkService : Service() {
         }
         clipboardManager = AndroidClipboardManager(applicationContext) { frame ->
             sendFrameSafe(frame)
+        }
+        photoLibraryManager = AndroidPhotoLibraryManager(applicationContext)
+        smsManager = AndroidSmsManager(applicationContext)
+
+        NotificationSyncBridge.transportSink = object : NotificationSyncBridge.TransportSink {
+            override fun onNotificationPosted(payload: NotificationPostPayload) {
+                sendPhaseEnvelope(ConduitMessageType.NOTIFICATIONS_POST, payload, streamId = 1u)
+            }
+
+            override fun onNotificationRemoved(payload: NotificationRemovedPayload) {
+                sendPhaseEnvelope(ConduitMessageType.NOTIFICATIONS_REMOVED, payload, streamId = 1u)
+            }
+
+            override fun onFilterSyncUpdated(payload: NotificationFilterSyncPayload) {
+                sendPhaseEnvelope(ConduitMessageType.NOTIFICATIONS_FILTER_SYNC, payload, streamId = 0u)
+            }
+
+            override fun onIconResponse(payload: NotificationIconRespPayload) {
+                sendPhaseEnvelope(ConduitMessageType.NOTIFICATIONS_ICON_RESP, payload, streamId = 0u)
+            }
+        }
+        SmsSyncBridge.onIncomingSms = { payload ->
+            sendPhaseEnvelope(ConduitMessageType.MESSAGES_INCOMING, payload, streamId = 1u)
         }
 
         createNotificationChannel()
@@ -240,6 +286,8 @@ class ConduitLinkService : Service() {
         if (activeService === this) {
             activeService = null
         }
+        NotificationSyncBridge.transportSink = null
+        SmsSyncBridge.onIncomingSms = null
         runCatching { registrationListener?.let { nsdManager?.unregisterService(it) } }
         runCatching { discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) } }
         runCatching { tlsServerSocket?.close() }
@@ -435,15 +483,28 @@ class ConduitLinkService : Service() {
         activeOutputStream = output
 
         val deviceName = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}"
+        val featurePerms = mapOf(
+            "notifications" to NotificationSyncBridge.isNotificationAccessEnabled(applicationContext),
+            "photos" to photoLibraryManager.hasMediaPermission(),
+            "sms" to smsManager.hasReadSmsPermission(),
+            "smsSend" to smsManager.hasSendSmsPermission(),
+            "contacts" to smsManager.hasContactsPermission()
+        )
         val hello = SessionHelloPayload(
             deviceId = identity.deviceId,
             deviceName = deviceName,
             platform = "android",
             osVersion = Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString(),
-            appVersion = "0.2.0",
+            appVersion = "0.3.0",
             transport = transport,
-            capabilities = listOf("files.chunked", "clipboard.v1"),
-            featurePermissions = emptyMap()
+            capabilities = listOf(
+                "files.chunked",
+                "clipboard.v1",
+                "notifications.v1",
+                "photos.mediastore",
+                "messages.sms"
+            ),
+            featurePermissions = featurePerms
         )
         val decoder = ConduitFrameDecoder()
         val buffer = ByteArray(65_536)
@@ -561,6 +622,84 @@ class ConduitLinkService : Service() {
                                     val clip = ConduitCodec.decodePayload<ClipboardSyncPayload>(header)
                                     clipboardManager.handleIncomingClipboard(clip)
                                 }
+                                ConduitMessageType.NOTIFICATIONS_DISMISS -> {
+                                    val req = ConduitCodec.decodePayload<NotificationDismissPayload>(header)
+                                    NotificationSyncBridge.handleDismiss(req.notifKey)
+                                }
+                                ConduitMessageType.NOTIFICATIONS_ACTION -> {
+                                    val req = ConduitCodec.decodePayload<NotificationActionReqPayload>(header)
+                                    NotificationSyncBridge.handleAction(req)
+                                }
+                                ConduitMessageType.NOTIFICATIONS_ICON_REQ -> {
+                                    val req = ConduitCodec.decodePayload<NotificationIconReqPayload>(header)
+                                    serviceScope.launch(Dispatchers.IO) {
+                                        NotificationSyncBridge.handleIconRequest(applicationContext, req)
+                                    }
+                                }
+                                ConduitMessageType.NOTIFICATIONS_FILTER_SYNC -> {
+                                    val req = ConduitCodec.decodePayload<NotificationFilterSyncPayload>(header)
+                                    NotificationSyncBridge.applyRemoteFilterSync(applicationContext, req)
+                                }
+                                ConduitMessageType.PHOTOS_QUERY_REQ -> {
+                                    val req = ConduitCodec.decodePayload<PhotosQueryReqPayload>(header)
+                                    serviceScope.launch(Dispatchers.IO) {
+                                        val resp = photoLibraryManager.queryMedia(req)
+                                        sendPhaseEnvelope(
+                                            ConduitMessageType.PHOTOS_QUERY_RESP,
+                                            resp,
+                                            replyTo = header.id,
+                                            streamId = 0u
+                                        )
+                                    }
+                                }
+                                ConduitMessageType.PHOTOS_THUMB_REQ -> {
+                                    val req = ConduitCodec.decodePayload<PhotosThumbReqPayload>(header)
+                                    serviceScope.launch(Dispatchers.IO) {
+                                        val resp = photoLibraryManager.generateThumbnails(req)
+                                        sendPhaseEnvelope(
+                                            ConduitMessageType.PHOTOS_THUMB_RESP,
+                                            resp,
+                                            replyTo = header.id,
+                                            streamId = 0u
+                                        )
+                                    }
+                                }
+                                ConduitMessageType.MESSAGES_THREADS_REQ -> {
+                                    val req = ConduitCodec.decodePayload<MessagesThreadsReqPayload>(header)
+                                    serviceScope.launch(Dispatchers.IO) {
+                                        val resp = smsManager.queryThreads(req)
+                                        sendPhaseEnvelope(
+                                            ConduitMessageType.MESSAGES_THREADS_RESP,
+                                            resp,
+                                            replyTo = header.id,
+                                            streamId = 0u
+                                        )
+                                    }
+                                }
+                                ConduitMessageType.MESSAGES_THREAD_DETAIL_REQ -> {
+                                    val req = ConduitCodec.decodePayload<MessagesThreadDetailReqPayload>(header)
+                                    serviceScope.launch(Dispatchers.IO) {
+                                        val resp = smsManager.queryThreadDetail(req)
+                                        sendPhaseEnvelope(
+                                            ConduitMessageType.MESSAGES_THREAD_DETAIL_RESP,
+                                            resp,
+                                            replyTo = header.id,
+                                            streamId = 0u
+                                        )
+                                    }
+                                }
+                                ConduitMessageType.MESSAGES_SEND_REQ -> {
+                                    val req = ConduitCodec.decodePayload<MessagesSendReqPayload>(header)
+                                    serviceScope.launch(Dispatchers.IO) {
+                                        val resp = smsManager.sendSms(req)
+                                        sendPhaseEnvelope(
+                                            ConduitMessageType.MESSAGES_SEND_RESP,
+                                            resp,
+                                            replyTo = header.id,
+                                            streamId = 0u
+                                        )
+                                    }
+                                }
                             }
                         }
                         else -> Unit
@@ -597,10 +736,27 @@ class ConduitLinkService : Service() {
         }
     }
 
+    private inline fun <reified T> sendPhaseEnvelope(
+        type: String,
+        payload: T,
+        replyTo: String? = null,
+        streamId: UInt = 0u
+    ) {
+        val frame = ConduitCodec.encodeFrame(
+            ConduitEnvelope(type = type, replyTo = replyTo, payload = payload),
+            streamId = streamId,
+            sequenceNo = outgoingSeq++
+        )
+        sendFrameSafe(frame)
+    }
+
     private fun onAuthenticatedSession(macName: String, macId: String, transport: TransportKind) {
         trustedMacStore.updateLastConnected(macId)
         ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Connected(macName, macId, transport))
         updateNotification("Connected to $macName")
+        serviceScope.launch {
+            NotificationSyncBridge.pushCurrentNotificationsAndFilters(applicationContext)
+        }
 
         val queuedTexts = synchronized(pendingClipboardTexts) {
             pendingClipboardTexts.toList().also { pendingClipboardTexts.clear() }

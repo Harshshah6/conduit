@@ -270,4 +270,50 @@ final class ConduitCoreTests: XCTestCase {
         XCTAssertEqual(reloaded.first?.kind, .image)
         XCTAssertEqual(reloaded.first?.imageBase64, compressed.base64EncodedString())
     }
+
+    @MainActor
+    func testPhase3ProtocolAndSyncManagers() throws {
+        let notif = NotificationPostPayload(
+            notifKey: "0|com.msg|42",
+            packageName: "com.msg",
+            appName: "Messenger",
+            title: "Sam",
+            text: "See you at 5!",
+            timestampMs: 1_797_000_000_000,
+            actions: [NotificationActionItem(actionId: "act_0", title: "Reply", hasRemoteInput: true, replyLabel: "Message")]
+        )
+        let notifFrame = try ConduitCodec.encodeFrame(ConduitEnvelope(type: ConduitMessageType.notificationsPost, payload: notif))
+        let decodedNotif = try ConduitCodec.decodeEnvelope(NotificationPostPayload.self, from: notifFrame.payload)
+        XCTAssertEqual(decodedNotif.payload, notif)
+
+        let notifMgr = NotificationSyncManager()
+        notifMgr.handleIncomingNotification(notif)
+        XCTAssertEqual(notifMgr.notifications.count, 1)
+        notifMgr.handleRemovedNotification(NotificationRemovedPayload(notifKey: notif.notifKey))
+        XCTAssertEqual(notifMgr.notifications.count, 0)
+
+        let photoItem = RemotePhotoItem(
+            mediaId: 12,
+            fileName: "IMG_0012.jpg",
+            remotePath: "content://media/external/images/media/12",
+            mimeType: "image/jpeg",
+            isVideo: false,
+            width: 1200,
+            height: 900,
+            sizeBytes: 345_000,
+            dateTakenMs: 1_797_000_000_000,
+            bucketName: "Camera"
+        )
+        let photoMgr = PhotoLibrarySyncManager()
+        photoMgr.handleQueryResponse(PhotosQueryRespPayload(offset: 0, totalCount: 1, hasMore: false, permissionGranted: true, items: [photoItem]))
+        XCTAssertEqual(photoMgr.photos.count, 1)
+        XCTAssertEqual(photoMgr.makeRemoteFileEntry(for: photoItem).path, photoItem.remotePath)
+
+        let msgMgr = MessagesSyncManager()
+        let thread = SmsThreadSummary(threadId: 5, address: "+15550199", displayName: "Sam", snippet: "Hey", timestampMs: 1000, unreadCount: 1)
+        let incoming = SmsMessageItem(messageId: 99, threadId: 5, address: "+15550199", displayName: "Sam", body: "Ready?", isIncoming: true, timestampMs: 2000, read: false)
+        msgMgr.handleThreadsResponse(MessagesThreadsRespPayload(threads: [thread], permissionGranted: true, canSend: true))
+        msgMgr.handleIncomingMessage(MessagesIncomingPayload(message: incoming, thread: thread))
+        XCTAssertEqual(msgMgr.messagesByThread[5]?.last?.body, "Ready?")
+    }
 }

@@ -59,6 +59,9 @@ public final class ConduitLinkManager: ObservableObject {
     public let adbBridge = ADBBridge()
     public let fileTransferManager = FileTransferManager()
     public let clipboardManager = ClipboardSyncManager()
+    public let notificationManager = NotificationSyncManager()
+    public let photoManager = PhotoLibrarySyncManager()
+    public let messagesManager = MessagesSyncManager()
 
     internal var activeTransportSession: ConduitSession? { activeSession }
 
@@ -85,6 +88,9 @@ public final class ConduitLinkManager: ObservableObject {
         self.trustedDevices = trustedStore.allDevices()
         self.fileTransferManager.attach(to: self)
         self.clipboardManager.attach(to: self)
+        self.notificationManager.attach(to: self)
+        self.photoManager.attach(to: self)
+        self.messagesManager.attach(to: self)
     }
 
     public func bootstrap() {
@@ -331,7 +337,7 @@ public final class ConduitLinkManager: ObservableObject {
     }
 
     public func disconnectActiveDevice() {
-        clipboardManager.setSessionActive(false)
+        clearActiveSessionManagers()
         activeSession?.close()
         activeSession = nil
         activeDevice = nil
@@ -339,6 +345,13 @@ public final class ConduitLinkManager: ObservableObject {
         currentRemotePath = ""
         remoteFilesNotice = nil
         connectionStatus = .disconnected
+    }
+
+    private func clearActiveSessionManagers() {
+        clipboardManager.setSessionActive(false)
+        notificationManager.handleSessionEnded()
+        photoManager.handleSessionEnded()
+        messagesManager.handleSessionEnded()
     }
 
     public func browseRemoteDirectory(path: String) {
@@ -472,11 +485,11 @@ public final class ConduitLinkManager: ObservableObject {
                 case .active:
                     break
                 case .failed(let message):
-                    self.clipboardManager.setSessionActive(false)
+                    self.clearActiveSessionManagers()
                     self.connectionStatus = .error(message)
                     self.activeDevice = nil
                 case .closed:
-                    self.clipboardManager.setSessionActive(false)
+                    self.clearActiveSessionManagers()
                     if case .connected = self.connectionStatus {
                         self.connectionStatus = .disconnected
                     }
@@ -514,7 +527,7 @@ public final class ConduitLinkManager: ObservableObject {
             osVersion: osVer,
             appVersion: "0.1.0",
             transport: session.transport,
-            capabilities: ["files.chunked", "clipboard.v1", "notifications.v1"],
+            capabilities: ["files.chunked", "clipboard.v1", "notifications.v1", "photos.mediastore", "messages.sms"],
             featurePermissions: [:]
         )
         session.sendEnvelope(ConduitEnvelope(type: ConduitMessageType.sessionHello, payload: hello), streamId: 0)
@@ -558,7 +571,7 @@ public final class ConduitLinkManager: ObservableObject {
                     deviceName: localDeviceName,
                     platform: "macos",
                     osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-                    capabilities: ["files.chunked", "clipboard.v1", "notifications.v1"]
+                    capabilities: ["files.chunked", "clipboard.v1", "notifications.v1", "photos.mediastore", "messages.sms"]
                 )
                 session.sendEnvelope(
                     ConduitEnvelope(type: ConduitMessageType.sessionHelloAck, replyTo: env.id, payload: ack),
@@ -618,6 +631,46 @@ public final class ConduitLinkManager: ObservableObject {
         case ConduitMessageType.clipboardSync:
             guard let env = try? ConduitCodec.decodeEnvelope(ClipboardSyncPayload.self, from: frame.payload) else { return }
             clipboardManager.handleIncomingClipboard(env.payload)
+
+        case ConduitMessageType.notificationsPost:
+            guard let env = try? ConduitCodec.decodeEnvelope(NotificationPostPayload.self, from: frame.payload) else { return }
+            notificationManager.handleIncomingNotification(env.payload)
+
+        case ConduitMessageType.notificationsRemoved:
+            guard let env = try? ConduitCodec.decodeEnvelope(NotificationRemovedPayload.self, from: frame.payload) else { return }
+            notificationManager.handleRemovedNotification(env.payload)
+
+        case ConduitMessageType.notificationsIconResp:
+            guard let env = try? ConduitCodec.decodeEnvelope(NotificationIconRespPayload.self, from: frame.payload) else { return }
+            notificationManager.handleIconResponse(env.payload)
+
+        case ConduitMessageType.notificationsFilterSync:
+            guard let env = try? ConduitCodec.decodeEnvelope(NotificationFilterSyncPayload.self, from: frame.payload) else { return }
+            notificationManager.handleFilterSync(env.payload)
+
+        case ConduitMessageType.photosQueryResp:
+            guard let env = try? ConduitCodec.decodeEnvelope(PhotosQueryRespPayload.self, from: frame.payload) else { return }
+            photoManager.handleQueryResponse(env.payload)
+
+        case ConduitMessageType.photosThumbResp:
+            guard let env = try? ConduitCodec.decodeEnvelope(PhotosThumbRespPayload.self, from: frame.payload) else { return }
+            photoManager.handleThumbResponse(env.payload)
+
+        case ConduitMessageType.messagesThreadsResp:
+            guard let env = try? ConduitCodec.decodeEnvelope(MessagesThreadsRespPayload.self, from: frame.payload) else { return }
+            messagesManager.handleThreadsResponse(env.payload)
+
+        case ConduitMessageType.messagesThreadDetailResp:
+            guard let env = try? ConduitCodec.decodeEnvelope(MessagesThreadDetailRespPayload.self, from: frame.payload) else { return }
+            messagesManager.handleThreadDetailResponse(env.payload)
+
+        case ConduitMessageType.messagesSendResp:
+            guard let env = try? ConduitCodec.decodeEnvelope(MessagesSendRespPayload.self, from: frame.payload) else { return }
+            messagesManager.handleSendResponse(env.payload)
+
+        case ConduitMessageType.messagesIncoming:
+            guard let env = try? ConduitCodec.decodeEnvelope(MessagesIncomingPayload.self, from: frame.payload) else { return }
+            messagesManager.handleIncomingMessage(env.payload)
 
         default:
             break

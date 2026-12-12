@@ -21,6 +21,8 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.*
@@ -36,6 +38,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.conduit.app.clipboard.AndroidClipboardEntry
 import com.conduit.app.clipboard.ClipboardStateHolder
 import com.conduit.app.files.AndroidTransferRecord
@@ -45,6 +50,8 @@ import com.conduit.app.networking.AndroidLinkState
 import com.conduit.app.networking.ConduitLinkService
 import com.conduit.app.networking.ConduitLinkStateHolder
 import com.conduit.app.networking.DiscoveredMacPeer
+import com.conduit.app.notifications.NotificationSyncBridge
+import com.conduit.app.photos.AndroidPhotoLibraryManager
 import com.conduit.app.security.DeviceIdentityManager
 import com.conduit.app.security.PairingClient
 import com.conduit.app.security.PairingVerificationState
@@ -143,7 +150,8 @@ private enum class AndroidTab(val label: String) {
     Home("Home"),
     Devices("Devices"),
     Files("Files"),
-    Clipboard("Clipboard"),
+    Clipboard("Clip"),
+    Notifications("Alerts"),
     Settings("Settings")
 }
 
@@ -274,13 +282,21 @@ fun ConduitRootScreen() {
                         AndroidTab.Devices -> Icons.Default.Devices
                         AndroidTab.Files -> Icons.Default.Folder
                         AndroidTab.Clipboard -> Icons.Default.ContentPaste
+                        AndroidTab.Notifications -> Icons.Default.Notifications
                         AndroidTab.Settings -> Icons.Default.Settings
                     }
                     NavigationBarItem(
                         selected = selectedTab == tab,
                         onClick = { selectedTab = tab },
                         icon = { Icon(icon, contentDescription = tab.label) },
-                        label = { Text(tab.label) }
+                        label = {
+                            Text(
+                                tab.label,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.Clip
+                            )
+                        }
                     )
                 }
             }
@@ -363,6 +379,7 @@ fun ConduitRootScreen() {
                     },
                     onClearUnpinned = { ConduitLinkService.activeService?.clipboardManager?.clearUnpinned() }
                 )
+                AndroidTab.Notifications -> NotificationsTab()
                 AndroidTab.Settings -> SettingsTab(localDeviceId = localIdentity.deviceId)
             }
         }
@@ -842,14 +859,158 @@ private fun DevicesTab(
 }
 
 @Composable
+private fun NotificationsTab() {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var accessEnabled by remember { mutableStateOf(NotificationSyncBridge.isNotificationAccessEnabled(context)) }
+    val listenerConnected by NotificationSyncBridge.listenerConnected.collectAsState()
+    val mirroredCount by NotificationSyncBridge.mirroredCount.collectAsState()
+    val appFilters by NotificationSyncBridge.appFilters.collectAsState()
+    val syncOngoing by NotificationSyncBridge.syncOngoing.collectAsState()
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                accessEnabled = NotificationSyncBridge.isNotificationAccessEnabled(context)
+                NotificationSyncBridge.refreshAppFilters(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(Unit) {
+        NotificationSyncBridge.refreshAppFilters(context)
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Text("Notification Mirroring", style = MaterialTheme.typography.titleMedium)
+        }
+        item {
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Notification Listener Access", style = MaterialTheme.typography.titleSmall)
+                            Text(
+                                when {
+                                    listenerConnected -> "Active ($mirroredCount forwarded)"
+                                    accessEnabled -> "Permitted — waiting for service bind"
+                                    else -> "Disabled — grant Notification Access to mirror alerts & inline replies"
+                                },
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Button(onClick = { NotificationSyncBridge.openNotificationAccessSettings(context) }) {
+                            Text(if (accessEnabled) "Settings" else "Grant")
+                        }
+                    }
+                    HorizontalDivider()
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Sync ongoing notifications", style = MaterialTheme.typography.bodyMedium)
+                            Text("Include persistent media/progress notifications", style = MaterialTheme.typography.bodySmall)
+                        }
+                        Switch(
+                            checked = syncOngoing,
+                            onCheckedChange = { NotificationSyncBridge.setSyncOngoing(context, it) }
+                        )
+                    }
+                }
+            }
+        }
+        item {
+            Text("Per-App Mirroring Filters", style = MaterialTheme.typography.titleSmall)
+        }
+        if (appFilters.isEmpty()) {
+            item {
+                OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "Apps appear here as notifications arrive. Toggle switches to exclude sensitive apps.",
+                        modifier = Modifier.padding(14.dp),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        } else {
+            items(appFilters, key = { it.packageName }) { app ->
+                OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(app.appName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                            Text(app.packageName, style = MaterialTheme.typography.labelSmall)
+                        }
+                        Switch(
+                            checked = !app.excluded,
+                            onCheckedChange = { enabled ->
+                                NotificationSyncBridge.setPackageExcluded(context, app.packageName, excluded = !enabled)
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun SettingsTab(localDeviceId: String) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val pm = remember { context.getSystemService(PowerManager::class.java) }
-    val ignoringBattery = remember { pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false }
+    val photoManager = remember { AndroidPhotoLibraryManager(context) }
+
+    var ignoringBattery by remember { mutableStateOf(pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false) }
+    var notifAccessGranted by remember { mutableStateOf(NotificationSyncBridge.isNotificationAccessEnabled(context)) }
+    var mediaGranted by remember { mutableStateOf(photoManager.hasMediaPermission()) }
+    var contactsGranted by remember {
+        mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED)
+    }
+    var smsGranted by remember {
+        mutableStateOf(
+            BuildConfig.IS_DIRECT_FLAVOR &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    val refreshPermissions = {
+        ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
+        notifAccessGranted = NotificationSyncBridge.isNotificationAccessEnabled(context)
+        mediaGranted = photoManager.hasMediaPermission()
+        contactsGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+        smsGranted = BuildConfig.IS_DIRECT_FLAVOR &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) refreshPermissions()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) {
+        refreshPermissions()
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -874,6 +1035,92 @@ private fun SettingsTab(localDeviceId: String) {
                 }) { Text("Configure") }
             }
         }
+
+        Text("Integration Permissions", style = MaterialTheme.typography.titleMedium)
+        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Notification Access", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (notifAccessGranted) "Enabled — notifications & replies sync to Mac" else "Required for Notification Mirroring",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                TextButton(onClick = { NotificationSyncBridge.openNotificationAccessSettings(context) }) {
+                    Text(if (notifAccessGranted) "Open" else "Enable")
+                }
+            }
+        }
+
+        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Photos & Videos", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (mediaGranted) "Granted — Mac Photos browser active" else "Grant Media access to browse Android photos on Mac",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                TextButton(onClick = {
+                    val perms = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        arrayOf(
+                            Manifest.permission.READ_MEDIA_IMAGES,
+                            Manifest.permission.READ_MEDIA_VIDEO,
+                            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
+                        )
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+                    } else {
+                        arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+                    }
+                    permissionLauncher.launch(perms)
+                }) { Text(if (mediaGranted) "Granted" else "Grant") }
+            }
+        }
+
+        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Contacts Lookup", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (contactsGranted) "Granted — resolves contact names in SMS & Calls" else "Optional — resolves phone numbers to contact names",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                TextButton(onClick = {
+                    permissionLauncher.launch(arrayOf(Manifest.permission.READ_CONTACTS))
+                }) { Text(if (contactsGranted) "Granted" else "Grant") }
+            }
+        }
+
+        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("SMS Inbox & Replies", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        when {
+                            !BuildConfig.IS_DIRECT_FLAVOR -> "Play build uses Notification Access inline replies; Direct APK enables full SMS inbox"
+                            smsGranted -> "Granted — full SMS browsing & sending active"
+                            else -> "Grant SMS permissions to browse & send SMS from Mac"
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                if (BuildConfig.IS_DIRECT_FLAVOR) {
+                    TextButton(onClick = {
+                        permissionLauncher.launch(
+                            arrayOf(
+                                Manifest.permission.READ_SMS,
+                                Manifest.permission.RECEIVE_SMS,
+                                Manifest.permission.SEND_SMS,
+                                Manifest.permission.READ_CONTACTS
+                            )
+                        )
+                    }) { Text(if (smsGranted) "Granted" else "Grant") }
+                }
+            }
+        }
+
         Text(
             "Distribution Flavor: ${if (BuildConfig.IS_DIRECT_FLAVOR) "Direct APK" else "Play-Compliant"}",
             style = MaterialTheme.typography.bodySmall

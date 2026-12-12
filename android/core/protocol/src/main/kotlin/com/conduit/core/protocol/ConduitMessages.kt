@@ -30,6 +30,28 @@ object ConduitMessageType {
 
     // Phase 2: Universal Clipboard
     const val CLIPBOARD_SYNC = "clipboard.sync"
+
+    // Phase 3: Notifications, Photos, SMS
+    const val NOTIFICATIONS_POST = "notifications.post"
+    const val NOTIFICATIONS_REMOVED = "notifications.removed"
+    const val NOTIFICATIONS_ICON_REQ = "notifications.icon_req"
+    const val NOTIFICATIONS_ICON_RESP = "notifications.icon_resp"
+    const val NOTIFICATIONS_DISMISS = "notifications.dismiss"
+    const val NOTIFICATIONS_ACTION = "notifications.action"
+    const val NOTIFICATIONS_FILTER_SYNC = "notifications.filter_sync"
+
+    const val PHOTOS_QUERY_REQ = "photos.query_req"
+    const val PHOTOS_QUERY_RESP = "photos.query_resp"
+    const val PHOTOS_THUMB_REQ = "photos.thumb_req"
+    const val PHOTOS_THUMB_RESP = "photos.thumb_resp"
+
+    const val MESSAGES_THREADS_REQ = "messages.threads_req"
+    const val MESSAGES_THREADS_RESP = "messages.threads_resp"
+    const val MESSAGES_THREAD_DETAIL_REQ = "messages.thread_detail_req"
+    const val MESSAGES_THREAD_DETAIL_RESP = "messages.thread_detail_resp"
+    const val MESSAGES_SEND_REQ = "messages.send_req"
+    const val MESSAGES_SEND_RESP = "messages.send_resp"
+    const val MESSAGES_INCOMING = "messages.incoming"
 }
 
 @Serializable
@@ -281,6 +303,208 @@ data class ClipboardSyncPayload(
     val imageBase64: String? = null,
     val sourceDeviceName: String,
     val createdAtMs: Long = System.currentTimeMillis()
+)
+
+// MARK: - Phase 3: Notifications, Photos, SMS
+
+@Serializable
+data class NotificationActionItem(
+    val actionId: String,
+    val title: String,
+    val hasRemoteInput: Boolean = false,
+    val replyLabel: String? = null
+)
+
+@Serializable
+data class NotificationPostPayload(
+    val notifKey: String,
+    val packageName: String,
+    val appName: String,
+    val title: String,
+    val text: String,
+    val subText: String? = null,
+    val timestampMs: Long,
+    val canDismiss: Boolean = true,
+    val isOngoing: Boolean = false,
+    val category: String? = null,
+    val iconHash: String? = null,
+    val actions: List<NotificationActionItem> = emptyList()
+)
+
+@Serializable
+data class NotificationRemovedPayload(
+    val notifKey: String
+)
+
+@Serializable
+data class NotificationIconReqPayload(
+    val packageName: String,
+    val iconHash: String? = null
+)
+
+@Serializable
+data class NotificationIconRespPayload(
+    val packageName: String,
+    val iconHash: String,
+    val iconPngBase64: String? = null
+)
+
+@Serializable
+data class NotificationDismissPayload(
+    val notifKey: String
+)
+
+@Serializable
+data class NotificationActionReqPayload(
+    val notifKey: String,
+    val actionId: String,
+    val inlineReplyText: String? = null
+)
+
+@Serializable
+data class NotificationAppFilterItem(
+    val packageName: String,
+    val appName: String,
+    val excluded: Boolean
+)
+
+@Serializable
+data class NotificationFilterSyncPayload(
+    val excludedPackages: List<String>,
+    val syncOngoing: Boolean = false,
+    val apps: List<NotificationAppFilterItem> = emptyList(),
+    val listenerEnabled: Boolean = true
+)
+
+@Serializable
+enum class PhotoMediaFilter {
+    @SerialName("all") ALL,
+    @SerialName("image") IMAGE,
+    @SerialName("video") VIDEO
+}
+
+@Serializable
+data class PhotosQueryReqPayload(
+    val offset: Int = 0,
+    val limit: Int = 60,
+    val mediaType: PhotoMediaFilter = PhotoMediaFilter.ALL,
+    val sortDescending: Boolean = true
+)
+
+@Serializable
+data class RemotePhotoItem(
+    val mediaId: Long,
+    val fileName: String,
+    val remotePath: String,
+    val mimeType: String,
+    val isVideo: Boolean,
+    val width: Int,
+    val height: Int,
+    val durationMs: Long? = null,
+    val sizeBytes: Long,
+    val dateTakenMs: Long,
+    val bucketName: String? = null
+)
+
+@Serializable
+data class PhotosQueryRespPayload(
+    val offset: Int,
+    val totalCount: Int,
+    val hasMore: Boolean,
+    val permissionGranted: Boolean,
+    val items: List<RemotePhotoItem>,
+    val notice: String? = null
+)
+
+@Serializable
+data class PhotosThumbReqPayload(
+    val mediaIds: List<Long>,
+    val sizePx: Int = 256
+)
+
+@Serializable
+data class RemotePhotoThumbnail(
+    val mediaId: Long,
+    val mimeType: String,
+    val dataBase64: String
+)
+
+@Serializable
+data class PhotosThumbRespPayload(
+    val thumbnails: List<RemotePhotoThumbnail>
+)
+
+@Serializable
+data class SmsThreadSummary(
+    val threadId: Long,
+    val address: String,
+    val displayName: String? = null,
+    val snippet: String,
+    val timestampMs: Long,
+    val unreadCount: Int = 0
+)
+
+@Serializable
+data class SmsMessageItem(
+    val messageId: Long,
+    val threadId: Long,
+    val address: String,
+    val displayName: String? = null,
+    val body: String,
+    val isIncoming: Boolean,
+    val timestampMs: Long,
+    val read: Boolean = true
+)
+
+@Serializable
+data class MessagesThreadsReqPayload(
+    val offset: Int = 0,
+    val limit: Int = 40,
+    val query: String? = null
+)
+
+@Serializable
+data class MessagesThreadsRespPayload(
+    val threads: List<SmsThreadSummary>,
+    val permissionGranted: Boolean,
+    val canSend: Boolean,
+    val notice: String? = null
+)
+
+@Serializable
+data class MessagesThreadDetailReqPayload(
+    val threadId: Long,
+    val address: String,
+    val limit: Int = 80
+)
+
+@Serializable
+data class MessagesThreadDetailRespPayload(
+    val threadId: Long,
+    val address: String,
+    val messages: List<SmsMessageItem>,
+    val notice: String? = null
+)
+
+@Serializable
+data class MessagesSendReqPayload(
+    val address: String,
+    val body: String,
+    val clientMessageId: String = UUID.randomUUID().toString().lowercase()
+)
+
+@Serializable
+data class MessagesSendRespPayload(
+    val clientMessageId: String,
+    val success: Boolean,
+    val errorMessage: String? = null,
+    val message: SmsMessageItem? = null
+)
+
+@Serializable
+data class MessagesIncomingPayload(
+    val message: SmsMessageItem,
+    val thread: SmsThreadSummary
 )
 
 @Serializable

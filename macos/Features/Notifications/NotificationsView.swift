@@ -70,6 +70,13 @@ public struct NotificationsView: View {
                 .frame(width: 210)
 
             Button {
+                notificationManager.sendTestBanner()
+            } label: {
+                Label("Test Banner", systemImage: "bell")
+            }
+            .disabled(Bundle.main.bundleURL.pathExtension != "app")
+
+            Button {
                 showFilterSheet = true
             } label: {
                 Label("App Filters", systemImage: "line.3.horizontal.decrease.circle")
@@ -86,20 +93,41 @@ public struct NotificationsView: View {
 
     @ViewBuilder
     private var permissionBanners: some View {
-        if !notificationManager.nativePermissionGranted && Bundle.main.bundleURL.pathExtension == "app" {
-            HStack {
-                Label("Enable macOS notifications to receive native banners and inline reply prompts.", systemImage: "bell.badge")
-                    .font(.caption)
-                Spacer()
-                Button("Enable macOS Alerts") {
-                    notificationManager.requestNativeNotificationPermission()
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            if !notificationManager.nativePermissionGranted {
+                HStack {
+                    Label("Enable macOS notifications to receive native banners and inline reply prompts.", systemImage: "bell.badge")
+                        .font(.caption)
+                    Spacer()
+                    Button("Enable macOS Alerts") {
+                        notificationManager.requestNativeNotificationPermission()
+                    }
+                    .controlSize(.small)
+                    Button("System Settings") {
+                        notificationManager.openSystemNotificationSettings()
+                    }
+                    .controlSize(.small)
                 }
-                .controlSize(.small)
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.08))
+                Divider()
+            } else if let err = notificationManager.lastBannerError {
+                HStack {
+                    Label("macOS alert notice: \(err)", systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundColor(.orange)
+                    Spacer()
+                    Button("System Settings") {
+                        notificationManager.openSystemNotificationSettings()
+                    }
+                    .controlSize(.small)
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 8)
+                .background(Color.orange.opacity(0.08))
+                Divider()
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 8)
-            .background(Color.accentColor.opacity(0.08))
-            Divider()
         }
 
         if let dev = linkManager.activeDevice,

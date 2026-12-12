@@ -52,6 +52,23 @@ object ConduitMessageType {
     const val MESSAGES_SEND_REQ = "messages.send_req"
     const val MESSAGES_SEND_RESP = "messages.send_resp"
     const val MESSAGES_INCOMING = "messages.incoming"
+
+    // Phase 4: Mirroring, Media, Calls, Camera
+    const val MIRROR_START_REQ = "mirror.start_req"
+    const val MIRROR_START_RESP = "mirror.start_resp"
+    const val MIRROR_STOP = "mirror.stop"
+    const val MIRROR_CONFIG_UPDATE = "mirror.config_update"
+
+    const val MEDIA_STATE = "media.state"
+    const val MEDIA_CONTROL = "media.control"
+
+    const val CALLS_STATE = "calls.state"
+    const val CALLS_ACTION = "calls.action"
+
+    const val CAMERA_START_REQ = "camera.start_req"
+    const val CAMERA_START_RESP = "camera.start_resp"
+    const val CAMERA_SWITCH_LENS = "camera.switch_lens"
+    const val CAMERA_STOP = "camera.stop"
 }
 
 @Serializable
@@ -506,6 +523,168 @@ data class MessagesIncomingPayload(
     val message: SmsMessageItem,
     val thread: SmsThreadSummary
 )
+
+// MARK: - Phase 4: Mirroring, Media, Calls, Camera
+
+@Serializable
+data class MirrorStartReqPayload(
+    val maxWidth: Int = 1280,
+    val maxHeight: Int = 720,
+    val fps: Int = 30,
+    val bitrateBps: Int = 4_000_000
+)
+
+@Serializable
+data class MirrorStartRespPayload(
+    val started: Boolean,
+    val awaitingConsent: Boolean = false,
+    val streamId: UInt = 2u,
+    val width: Int = 0,
+    val height: Int = 0,
+    val message: String? = null
+)
+
+@Serializable
+data class MirrorConfigUpdatePayload(
+    val width: Int,
+    val height: Int,
+    val rotationDeg: Int = 0
+)
+
+@Serializable
+data class MediaStatePayload(
+    val hasActiveSession: Boolean,
+    val packageName: String? = null,
+    val appName: String? = null,
+    val title: String = "",
+    val artist: String = "",
+    val album: String = "",
+    val durationMs: Long = 0L,
+    val positionMs: Long = 0L,
+    val isPlaying: Boolean = false,
+    val artworkBase64: String? = null
+)
+
+@Serializable
+enum class MediaControlAction {
+    @SerialName("play") PLAY,
+    @SerialName("pause") PAUSE,
+    @SerialName("toggle") TOGGLE,
+    @SerialName("next") NEXT,
+    @SerialName("previous") PREVIOUS,
+    @SerialName("seek") SEEK,
+    @SerialName("refresh") REFRESH
+}
+
+@Serializable
+data class MediaControlPayload(
+    val action: MediaControlAction,
+    val positionMs: Long? = null
+)
+
+@Serializable
+enum class CallLifecycleState {
+    @SerialName("idle") IDLE,
+    @SerialName("ringing") RINGING,
+    @SerialName("offhook") OFFHOOK
+}
+
+@Serializable
+data class CallStatePayload(
+    val state: CallLifecycleState,
+    val phoneNumber: String? = null,
+    val contactName: String? = null,
+    val canAnswer: Boolean = false,
+    val canDecline: Boolean = false,
+    val permissionGranted: Boolean = true,
+    val notice: String? = null
+)
+
+@Serializable
+enum class CallControlAction {
+    @SerialName("answer") ANSWER,
+    @SerialName("decline") DECLINE,
+    @SerialName("refresh") REFRESH
+}
+
+@Serializable
+data class CallActionPayload(
+    val action: CallControlAction
+)
+
+@Serializable
+enum class CameraLens {
+    @SerialName("back") BACK,
+    @SerialName("front") FRONT
+}
+
+@Serializable
+data class CameraStartReqPayload(
+    val lens: CameraLens = CameraLens.BACK,
+    val width: Int = 1280,
+    val height: Int = 720,
+    val fps: Int = 30
+)
+
+@Serializable
+data class CameraStartRespPayload(
+    val started: Boolean,
+    val lens: CameraLens = CameraLens.BACK,
+    val streamId: UInt = 3u,
+    val width: Int = 0,
+    val height: Int = 0,
+    val message: String? = null
+)
+
+@Serializable
+data class CameraSwitchLensPayload(
+    val lens: CameraLens
+)
+
+/**
+ * Binary payload layout for [ConduitFrameType.VIDEO_FRAME] (0x03):
+ * [1B flags (0x01=SPS/PPS config, 0x02=keyframe)][8B uint64 ptsUs][N bytes Annex-B H.264 NAL]
+ */
+data class VideoFramePacket(
+    val flags: Byte,
+    val ptsUs: Long,
+    val annexBData: ByteArray
+) {
+    companion object {
+        const val HEADER_SIZE = 9
+        const val FLAG_CONFIG: Byte = 0x01
+        const val FLAG_KEYFRAME: Byte = 0x02
+
+        fun decode(payload: ByteArray): VideoFramePacket? {
+            if (payload.size < HEADER_SIZE) return null
+            val flags = payload[0]
+            val ptsUs = ByteBuffer.wrap(payload, 1, 8).order(ByteOrder.BIG_ENDIAN).getLong()
+            val body = payload.copyOfRange(HEADER_SIZE, payload.size)
+            return VideoFramePacket(flags, ptsUs, body)
+        }
+    }
+
+    fun encode(): ByteArray {
+        val out = ByteArray(HEADER_SIZE + annexBData.size)
+        out[0] = flags
+        ByteBuffer.wrap(out, 1, 8).order(ByteOrder.BIG_ENDIAN).putLong(ptsUs)
+        System.arraycopy(annexBData, 0, out, HEADER_SIZE, annexBData.size)
+        return out
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is VideoFramePacket) return false
+        return flags == other.flags && ptsUs == other.ptsUs && annexBData.contentEquals(other.annexBData)
+    }
+
+    override fun hashCode(): Int {
+        var result = flags.toInt()
+        result = 31 * result + ptsUs.hashCode()
+        result = 31 * result + annexBData.contentHashCode()
+        return result
+    }
+}
 
 @Serializable
 class EmptyPayload

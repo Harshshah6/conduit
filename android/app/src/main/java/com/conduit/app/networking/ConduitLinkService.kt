@@ -18,17 +18,24 @@ import android.os.IBinder
 import android.os.StatFs
 import androidx.core.app.NotificationCompat
 import com.conduit.app.MainActivity
+import com.conduit.app.calls.AndroidCallManager
+import com.conduit.app.camera.AndroidCameraStreamManager
 import com.conduit.app.clipboard.AndroidClipboardManager
 import com.conduit.app.clipboard.ClipboardTrampolineActivity
 import com.conduit.app.files.AndroidFileTransferManager
+import com.conduit.app.media.AndroidMediaSessionManager
 import com.conduit.app.messages.AndroidSmsManager
 import com.conduit.app.messages.SmsSyncBridge
+import com.conduit.app.mirror.ScreenMirrorController
 import com.conduit.app.notifications.NotificationSyncBridge
 import com.conduit.app.photos.AndroidPhotoLibraryManager
 import com.conduit.app.security.DeviceIdentityManager
 import com.conduit.app.security.LocalDeviceIdentity
 import com.conduit.app.security.TrustedMacStore
 import com.conduit.app.security.X509CertificateGenerator
+import com.conduit.core.protocol.CallActionPayload
+import com.conduit.core.protocol.CameraStartReqPayload
+import com.conduit.core.protocol.CameraSwitchLensPayload
 import com.conduit.core.protocol.ClipboardSyncPayload
 import com.conduit.core.protocol.ConduitCodec
 import com.conduit.core.protocol.ConduitEnvelope
@@ -43,10 +50,12 @@ import com.conduit.core.protocol.FileTransferCompletePayload
 import com.conduit.core.protocol.FileTransferControlPayload
 import com.conduit.core.protocol.FileTransferOfferPayload
 import com.conduit.core.protocol.FilesListReqPayload
+import com.conduit.core.protocol.MediaControlPayload
 import com.conduit.core.protocol.MessagesIncomingPayload
 import com.conduit.core.protocol.MessagesSendReqPayload
 import com.conduit.core.protocol.MessagesThreadDetailReqPayload
 import com.conduit.core.protocol.MessagesThreadsReqPayload
+import com.conduit.core.protocol.MirrorStartReqPayload
 import com.conduit.core.protocol.NotificationActionReqPayload
 import com.conduit.core.protocol.NotificationDismissPayload
 import com.conduit.core.protocol.NotificationFilterSyncPayload
@@ -204,6 +213,12 @@ class ConduitLinkService : Service() {
         private set
     lateinit var smsManager: AndroidSmsManager
         private set
+    lateinit var mediaSessionManager: AndroidMediaSessionManager
+        private set
+    lateinit var callManager: AndroidCallManager
+        private set
+    lateinit var cameraStreamManager: AndroidCameraStreamManager
+        private set
 
     private var outgoingSeq: UInt = 1u
 
@@ -232,6 +247,24 @@ class ConduitLinkService : Service() {
         }
         photoLibraryManager = AndroidPhotoLibraryManager(applicationContext)
         smsManager = AndroidSmsManager(applicationContext)
+        mediaSessionManager = AndroidMediaSessionManager(applicationContext) { state ->
+            sendPhaseEnvelope(ConduitMessageType.MEDIA_STATE, state, streamId = 1u)
+        }
+        callManager = AndroidCallManager(applicationContext) { state ->
+            sendPhaseEnvelope(ConduitMessageType.CALLS_STATE, state, streamId = 1u)
+        }
+        cameraStreamManager = AndroidCameraStreamManager(
+            context = applicationContext,
+            onFrame = { frame -> sendFrameSafe(frame) },
+            onStartResponse = { resp -> sendPhaseEnvelope(ConduitMessageType.CAMERA_START_RESP, resp, streamId = 0u) }
+        )
+        ScreenMirrorController.frameSink = { frame -> sendFrameSafe(frame) }
+        ScreenMirrorController.startResponseSink = { resp ->
+            sendPhaseEnvelope(ConduitMessageType.MIRROR_START_RESP, resp, streamId = 0u)
+        }
+
+        mediaSessionManager.startObserving()
+        callManager.startObserving()
 
         NotificationSyncBridge.transportSink = object : NotificationSyncBridge.TransportSink {
             override fun onNotificationPosted(payload: NotificationPostPayload) {
@@ -288,6 +321,12 @@ class ConduitLinkService : Service() {
         }
         NotificationSyncBridge.transportSink = null
         SmsSyncBridge.onIncomingSms = null
+        ScreenMirrorController.frameSink = null
+        ScreenMirrorController.startResponseSink = null
+        ScreenMirrorController.stopMirroring(applicationContext)
+        cameraStreamManager.stop()
+        mediaSessionManager.stopObserving()
+        callManager.stopObserving()
         runCatching { registrationListener?.let { nsdManager?.unregisterService(it) } }
         runCatching { discoveryListener?.let { nsdManager?.stopServiceDiscovery(it) } }
         runCatching { tlsServerSocket?.close() }
@@ -488,21 +527,28 @@ class ConduitLinkService : Service() {
             "photos" to photoLibraryManager.hasMediaPermission(),
             "sms" to smsManager.hasReadSmsPermission(),
             "smsSend" to smsManager.hasSendSmsPermission(),
-            "contacts" to smsManager.hasContactsPermission()
+            "contacts" to smsManager.hasContactsPermission(),
+            "phoneState" to callManager.hasPhoneStatePermission(),
+            "answerCalls" to callManager.hasAnswerPermission(),
+            "camera" to cameraStreamManager.hasCameraPermission()
         )
         val hello = SessionHelloPayload(
             deviceId = identity.deviceId,
             deviceName = deviceName,
             platform = "android",
             osVersion = Build.VERSION.RELEASE ?: Build.VERSION.SDK_INT.toString(),
-            appVersion = "0.3.0",
+            appVersion = "0.4.0",
             transport = transport,
             capabilities = listOf(
                 "files.chunked",
                 "clipboard.v1",
                 "notifications.v1",
                 "photos.mediastore",
-                "messages.sms"
+                "messages.sms",
+                "mirror.h264",
+                "media.session",
+                "calls.telecom",
+                "camera.stream"
             ),
             featurePermissions = featurePerms
         )
@@ -700,6 +746,32 @@ class ConduitLinkService : Service() {
                                         )
                                     }
                                 }
+                                ConduitMessageType.MIRROR_START_REQ -> {
+                                    val req = ConduitCodec.decodePayload<MirrorStartReqPayload>(header)
+                                    ScreenMirrorController.requestStart(applicationContext, req)
+                                }
+                                ConduitMessageType.MIRROR_STOP -> {
+                                    ScreenMirrorController.stopMirroring(applicationContext)
+                                }
+                                ConduitMessageType.MEDIA_CONTROL -> {
+                                    val ctrl = ConduitCodec.decodePayload<MediaControlPayload>(header)
+                                    mediaSessionManager.handleControl(ctrl)
+                                }
+                                ConduitMessageType.CALLS_ACTION -> {
+                                    val act = ConduitCodec.decodePayload<CallActionPayload>(header)
+                                    callManager.handleAction(act)
+                                }
+                                ConduitMessageType.CAMERA_START_REQ -> {
+                                    val req = ConduitCodec.decodePayload<CameraStartReqPayload>(header)
+                                    cameraStreamManager.start(req)
+                                }
+                                ConduitMessageType.CAMERA_SWITCH_LENS -> {
+                                    val req = ConduitCodec.decodePayload<CameraSwitchLensPayload>(header)
+                                    cameraStreamManager.switchLens(req.lens)
+                                }
+                                ConduitMessageType.CAMERA_STOP -> {
+                                    cameraStreamManager.stop()
+                                }
                             }
                         }
                         else -> Unit
@@ -714,6 +786,8 @@ class ConduitLinkService : Service() {
         } finally {
             if (activeOutputStream === output) {
                 activeOutputStream = null
+                ScreenMirrorController.stopMirroring(applicationContext)
+                cameraStreamManager.stop()
             }
             runCatching { closeable.close() }
             if (ConduitLinkStateHolder.linkState.value is AndroidLinkState.Connected) {
@@ -756,6 +830,8 @@ class ConduitLinkService : Service() {
         updateNotification("Connected to $macName")
         serviceScope.launch {
             NotificationSyncBridge.pushCurrentNotificationsAndFilters(applicationContext)
+            mediaSessionManager.refreshSessions()
+            callManager.publishCurrentState()
         }
 
         val queuedTexts = synchronized(pendingClipboardTexts) {

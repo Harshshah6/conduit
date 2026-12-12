@@ -102,6 +102,23 @@ public enum ConduitMessageType {
     public static let messagesSendReq = "messages.send_req"
     public static let messagesSendResp = "messages.send_resp"
     public static let messagesIncoming = "messages.incoming"
+
+    // Phase 4: Mirroring, Media, Calls, Camera
+    public static let mirrorStartReq = "mirror.start_req"
+    public static let mirrorStartResp = "mirror.start_resp"
+    public static let mirrorStop = "mirror.stop"
+    public static let mirrorConfigUpdate = "mirror.config_update"
+
+    public static let mediaState = "media.state"
+    public static let mediaControl = "media.control"
+
+    public static let callsState = "calls.state"
+    public static let callsAction = "calls.action"
+
+    public static let cameraStartReq = "camera.start_req"
+    public static let cameraStartResp = "camera.start_resp"
+    public static let cameraSwitchLens = "camera.switch_lens"
+    public static let cameraStop = "camera.stop"
 }
 
 public enum TransportKind: String, Codable, Sendable {
@@ -917,6 +934,255 @@ public struct MessagesIncomingPayload: Codable, Equatable, Sendable {
     public init(message: SmsMessageItem, thread: SmsThreadSummary) {
         self.message = message
         self.thread = thread
+    }
+}
+
+// MARK: - Phase 4: Mirroring, Media, Calls, Camera
+
+public struct MirrorStartReqPayload: Codable, Equatable, Sendable {
+    public let maxWidth: Int
+    public let maxHeight: Int
+    public let fps: Int
+    public let bitrateBps: Int
+
+    public init(maxWidth: Int = 1280, maxHeight: Int = 720, fps: Int = 30, bitrateBps: Int = 4_000_000) {
+        self.maxWidth = maxWidth
+        self.maxHeight = maxHeight
+        self.fps = fps
+        self.bitrateBps = bitrateBps
+    }
+}
+
+public struct MirrorStartRespPayload: Codable, Equatable, Sendable {
+    public let started: Bool
+    public let awaitingConsent: Bool
+    public let streamId: UInt32
+    public let width: Int
+    public let height: Int
+    public let message: String?
+
+    public init(
+        started: Bool,
+        awaitingConsent: Bool = false,
+        streamId: UInt32 = 2,
+        width: Int = 0,
+        height: Int = 0,
+        message: String? = nil
+    ) {
+        self.started = started
+        self.awaitingConsent = awaitingConsent
+        self.streamId = streamId
+        self.width = width
+        self.height = height
+        self.message = message
+    }
+}
+
+public struct MirrorConfigUpdatePayload: Codable, Equatable, Sendable {
+    public let width: Int
+    public let height: Int
+    public let rotationDeg: Int
+
+    public init(width: Int, height: Int, rotationDeg: Int = 0) {
+        self.width = width
+        self.height = height
+        self.rotationDeg = rotationDeg
+    }
+}
+
+public struct MediaStatePayload: Codable, Equatable, Sendable {
+    public let hasActiveSession: Bool
+    public let packageName: String?
+    public let appName: String?
+    public let title: String
+    public let artist: String
+    public let album: String
+    public let durationMs: Int64
+    public let positionMs: Int64
+    public let isPlaying: Bool
+    public let artworkBase64: String?
+
+    public init(
+        hasActiveSession: Bool,
+        packageName: String? = nil,
+        appName: String? = nil,
+        title: String = "",
+        artist: String = "",
+        album: String = "",
+        durationMs: Int64 = 0,
+        positionMs: Int64 = 0,
+        isPlaying: Bool = false,
+        artworkBase64: String? = nil
+    ) {
+        self.hasActiveSession = hasActiveSession
+        self.packageName = packageName
+        self.appName = appName
+        self.title = title
+        self.artist = artist
+        self.album = album
+        self.durationMs = durationMs
+        self.positionMs = positionMs
+        self.isPlaying = isPlaying
+        self.artworkBase64 = artworkBase64
+    }
+}
+
+public enum MediaControlAction: String, Codable, Sendable {
+    case play
+    case pause
+    case toggle
+    case next
+    case previous
+    case seek
+    case refresh
+}
+
+public struct MediaControlPayload: Codable, Equatable, Sendable {
+    public let action: MediaControlAction
+    public let positionMs: Int64?
+
+    public init(action: MediaControlAction, positionMs: Int64? = nil) {
+        self.action = action
+        self.positionMs = positionMs
+    }
+}
+
+public enum CallLifecycleState: String, Codable, Sendable {
+    case idle
+    case ringing
+    case offhook
+}
+
+public struct CallStatePayload: Codable, Equatable, Sendable {
+    public let state: CallLifecycleState
+    public let phoneNumber: String?
+    public let contactName: String?
+    public let canAnswer: Bool
+    public let canDecline: Bool
+    public let permissionGranted: Bool
+    public let notice: String?
+
+    public init(
+        state: CallLifecycleState,
+        phoneNumber: String? = nil,
+        contactName: String? = nil,
+        canAnswer: Bool = false,
+        canDecline: Bool = false,
+        permissionGranted: Bool = true,
+        notice: String? = nil
+    ) {
+        self.state = state
+        self.phoneNumber = phoneNumber
+        self.contactName = contactName
+        self.canAnswer = canAnswer
+        self.canDecline = canDecline
+        self.permissionGranted = permissionGranted
+        self.notice = notice
+    }
+}
+
+public enum CallControlAction: String, Codable, Sendable {
+    case answer
+    case decline
+    case refresh
+}
+
+public struct CallActionPayload: Codable, Equatable, Sendable {
+    public let action: CallControlAction
+
+    public init(action: CallControlAction) {
+        self.action = action
+    }
+}
+
+public enum CameraLens: String, Codable, CaseIterable, Sendable {
+    case back
+    case front
+}
+
+public struct CameraStartReqPayload: Codable, Equatable, Sendable {
+    public let lens: CameraLens
+    public let width: Int
+    public let height: Int
+    public let fps: Int
+
+    public init(lens: CameraLens = .back, width: Int = 1280, height: Int = 720, fps: Int = 30) {
+        self.lens = lens
+        self.width = width
+        self.height = height
+        self.fps = fps
+    }
+}
+
+public struct CameraStartRespPayload: Codable, Equatable, Sendable {
+    public let started: Bool
+    public let lens: CameraLens
+    public let streamId: UInt32
+    public let width: Int
+    public let height: Int
+    public let message: String?
+
+    public init(
+        started: Bool,
+        lens: CameraLens = .back,
+        streamId: UInt32 = 3,
+        width: Int = 0,
+        height: Int = 0,
+        message: String? = nil
+    ) {
+        self.started = started
+        self.lens = lens
+        self.streamId = streamId
+        self.width = width
+        self.height = height
+        self.message = message
+    }
+}
+
+public struct CameraSwitchLensPayload: Codable, Equatable, Sendable {
+    public let lens: CameraLens
+
+    public init(lens: CameraLens) {
+        self.lens = lens
+    }
+}
+
+/// Binary payload layout for `ConduitFrameType.videoFrame` (0x03):
+/// [1B flags (0x01=SPS/PPS config, 0x02=keyframe)][8B uint64 ptsUs][N bytes Annex-B H.264 NAL]
+public struct VideoFramePacket: Equatable, Sendable {
+    public static let headerSize = 9
+    public static let flagConfig: UInt8 = 0x01
+    public static let flagKeyframe: UInt8 = 0x02
+
+    public let flags: UInt8
+    public let ptsUs: UInt64
+    public let annexBData: Data
+
+    public init(flags: UInt8, ptsUs: UInt64, annexBData: Data) {
+        self.flags = flags
+        self.ptsUs = ptsUs
+        self.annexBData = annexBData
+    }
+
+    public func encode() -> Data {
+        var out = Data(capacity: Self.headerSize + annexBData.count)
+        out.append(flags)
+        var bigPts = ptsUs.bigEndian
+        Swift.withUnsafeBytes(of: &bigPts) { out.append(contentsOf: $0) }
+        out.append(annexBData)
+        return out
+    }
+
+    public static func decode(from payload: Data) -> VideoFramePacket? {
+        guard payload.count >= headerSize else { return nil }
+        let start = payload.startIndex
+        let flags = payload[start]
+        var pts: UInt64 = 0
+        for i in 1..<9 {
+            pts = (pts << 8) | UInt64(payload[start + i])
+        }
+        let body = Data(payload[(start + 9)..<payload.endIndex])
+        return VideoFramePacket(flags: flags, ptsUs: pts, annexBData: body)
     }
 }
 

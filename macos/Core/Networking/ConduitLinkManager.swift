@@ -62,6 +62,10 @@ public final class ConduitLinkManager: ObservableObject {
     public let notificationManager = NotificationSyncManager()
     public let photoManager = PhotoLibrarySyncManager()
     public let messagesManager = MessagesSyncManager()
+    public let mediaManager = MediaControlSyncManager()
+    public let callManager = CallSyncManager()
+    public let mirrorManager = MirrorSyncManager()
+    public let cameraManager = CameraSyncManager()
 
     internal var activeTransportSession: ConduitSession? { activeSession }
 
@@ -91,6 +95,10 @@ public final class ConduitLinkManager: ObservableObject {
         self.notificationManager.attach(to: self)
         self.photoManager.attach(to: self)
         self.messagesManager.attach(to: self)
+        self.mediaManager.attach(to: self)
+        self.callManager.attach(to: self)
+        self.mirrorManager.attach(to: self)
+        self.cameraManager.attach(to: self)
     }
 
     public func bootstrap() {
@@ -352,6 +360,10 @@ public final class ConduitLinkManager: ObservableObject {
         notificationManager.handleSessionEnded()
         photoManager.handleSessionEnded()
         messagesManager.handleSessionEnded()
+        mediaManager.handleSessionEnded()
+        callManager.handleSessionEnded()
+        mirrorManager.handleSessionEnded()
+        cameraManager.handleSessionEnded()
     }
 
     public func browseRemoteDirectory(path: String) {
@@ -525,9 +537,13 @@ public final class ConduitLinkManager: ObservableObject {
             deviceName: localDeviceName,
             platform: "macos",
             osVersion: osVer,
-            appVersion: "0.1.0",
+            appVersion: "0.4.0",
             transport: session.transport,
-            capabilities: ["files.chunked", "clipboard.v1", "notifications.v1", "photos.mediastore", "messages.sms"],
+            capabilities: [
+                "files.chunked", "clipboard.v1", "notifications.v1",
+                "photos.mediastore", "messages.sms",
+                "mirror.h264", "media.session", "calls.telecom", "camera.stream"
+            ],
             featurePermissions: [:]
         )
         session.sendEnvelope(ConduitEnvelope(type: ConduitMessageType.sessionHello, payload: hello), streamId: 0)
@@ -536,6 +552,15 @@ public final class ConduitLinkManager: ObservableObject {
     private func handleSessionFrame(_ frame: ConduitFrame, on session: ConduitSession) {
         if frame.frameType == .fileChunk {
             fileTransferManager.handleIncomingChunkFrame(frame)
+            return
+        }
+        if frame.frameType == .mediaFrame {
+            guard let packet = VideoFramePacket.decode(from: frame.payload) else { return }
+            if frame.streamId == 2 {
+                mirrorManager.handleVideoFrame(packet)
+            } else if frame.streamId == 3 {
+                cameraManager.handleVideoFrame(packet)
+            }
             return
         }
 
@@ -571,7 +596,11 @@ public final class ConduitLinkManager: ObservableObject {
                     deviceName: localDeviceName,
                     platform: "macos",
                     osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
-                    capabilities: ["files.chunked", "clipboard.v1", "notifications.v1", "photos.mediastore", "messages.sms"]
+                    capabilities: [
+                        "files.chunked", "clipboard.v1", "notifications.v1",
+                        "photos.mediastore", "messages.sms",
+                        "mirror.h264", "media.session", "calls.telecom", "camera.stream"
+                    ]
                 )
                 session.sendEnvelope(
                     ConduitEnvelope(type: ConduitMessageType.sessionHelloAck, replyTo: env.id, payload: ack),
@@ -671,6 +700,22 @@ public final class ConduitLinkManager: ObservableObject {
         case ConduitMessageType.messagesIncoming:
             guard let env = try? ConduitCodec.decodeEnvelope(MessagesIncomingPayload.self, from: frame.payload) else { return }
             messagesManager.handleIncomingMessage(env.payload)
+
+        case ConduitMessageType.mirrorStartResp:
+            guard let env = try? ConduitCodec.decodeEnvelope(MirrorStartRespPayload.self, from: frame.payload) else { return }
+            mirrorManager.handleStartResponse(env.payload)
+
+        case ConduitMessageType.mediaState:
+            guard let env = try? ConduitCodec.decodeEnvelope(MediaStatePayload.self, from: frame.payload) else { return }
+            mediaManager.handleMediaState(env.payload)
+
+        case ConduitMessageType.callsState:
+            guard let env = try? ConduitCodec.decodeEnvelope(CallStatePayload.self, from: frame.payload) else { return }
+            callManager.handleCallState(env.payload)
+
+        case ConduitMessageType.cameraStartResp:
+            guard let env = try? ConduitCodec.decodeEnvelope(CameraStartRespPayload.self, from: frame.payload) else { return }
+            cameraManager.handleStartResponse(env.payload)
 
         default:
             break

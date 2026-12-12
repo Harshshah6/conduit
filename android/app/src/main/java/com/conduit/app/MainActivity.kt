@@ -982,6 +982,12 @@ private fun SettingsTab(localDeviceId: String) {
                 ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
         )
     }
+    var phoneGranted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
+        )
+    }
 
     val refreshPermissions = {
         ignoringBattery = pm?.isIgnoringBatteryOptimizations(context.packageName) ?: false
@@ -991,6 +997,8 @@ private fun SettingsTab(localDeviceId: String) {
         smsGranted = BuildConfig.IS_DIRECT_FLAVOR &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.SEND_SMS) == PackageManager.PERMISSION_GRANTED
+        phoneGranted = ContextCompat.checkSelfPermission(context, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ANSWER_PHONE_CALLS) == PackageManager.PERMISSION_GRANTED
     }
 
     DisposableEffect(lifecycleOwner) {
@@ -1118,6 +1126,27 @@ private fun SettingsTab(localDeviceId: String) {
                         )
                     }) { Text(if (smsGranted) "Granted" else "Grant") }
                 }
+            }
+        }
+
+        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+            Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Incoming Call Controls", style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        if (phoneGranted) "Granted — caller alerts & answer/decline controls active" else "Grant Phone permissions for incoming call alerts & controls",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+                TextButton(onClick = {
+                    permissionLauncher.launch(
+                        arrayOf(
+                            Manifest.permission.READ_PHONE_STATE,
+                            Manifest.permission.ANSWER_PHONE_CALLS,
+                            Manifest.permission.READ_CONTACTS
+                        )
+                    )
+                }) { Text(if (phoneGranted) "Granted" else "Grant") }
             }
         }
 

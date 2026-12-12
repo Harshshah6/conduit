@@ -152,4 +152,41 @@ class ConduitProtocolTest {
         val smsHeader = ConduitCodec.decodeHeader(smsFrame.payload)
         assertEquals(sms, ConduitCodec.decodePayload<MessagesThreadsRespPayload>(smsHeader))
     }
+
+    @Test
+    fun phase4MirrorMediaCallsCameraAndVideoPacketRoundtrip() {
+        val sampleNal = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E)
+        val packet = VideoFramePacket(
+            flags = VideoFramePacket.FLAG_CONFIG,
+            ptsUs = 123_456_789L,
+            annexBData = sampleNal
+        )
+        val encoded = packet.encode()
+        assertEquals(VideoFramePacket.HEADER_SIZE + sampleNal.size, encoded.size)
+        assertEquals(packet, VideoFramePacket.decode(encoded))
+
+        val media = MediaStatePayload(
+            hasActiveSession = true,
+            packageName = "com.spotify.music",
+            appName = "Spotify",
+            title = "Track One",
+            artist = "Artist",
+            album = "Album",
+            durationMs = 180_000L,
+            positionMs = 42_000L,
+            isPlaying = true
+        )
+        val mFrame = ConduitCodec.encodeFrame(ConduitEnvelope(type = ConduitMessageType.MEDIA_STATE, payload = media))
+        assertEquals(media, ConduitCodec.decodePayload<MediaStatePayload>(ConduitCodec.decodeHeader(mFrame.payload)))
+
+        val call = CallStatePayload(
+            state = CallLifecycleState.RINGING,
+            phoneNumber = "+15550001111",
+            contactName = "Taylor",
+            canAnswer = true,
+            canDecline = true
+        )
+        val cFrame = ConduitCodec.encodeFrame(ConduitEnvelope(type = ConduitMessageType.CALLS_STATE, payload = call))
+        assertEquals(call, ConduitCodec.decodePayload<CallStatePayload>(ConduitCodec.decodeHeader(cFrame.payload)))
+    }
 }

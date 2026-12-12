@@ -165,6 +165,14 @@ public struct MainWindowView: View {
             MessagesView(linkManager: linkManager)
         case .clipboard:
             ClipboardView(linkManager: linkManager)
+        case .mirroring:
+            MirroringView(linkManager: linkManager)
+        case .calls:
+            CallsView(linkManager: linkManager)
+        case .media:
+            MediaView(linkManager: linkManager)
+        case .camera:
+            CameraView(linkManager: linkManager)
         case .settings:
             SettingsView(linkManager: linkManager)
         default:

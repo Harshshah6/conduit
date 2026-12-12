@@ -316,4 +316,40 @@ final class ConduitCoreTests: XCTestCase {
         msgMgr.handleIncomingMessage(MessagesIncomingPayload(message: incoming, thread: thread))
         XCTAssertEqual(msgMgr.messagesByThread[5]?.last?.body, "Ready?")
     }
+
+    @MainActor
+    func testPhase4VideoPacketNalSplitAndManagers() throws {
+        let annexB = Data([
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x3C, 0x80,
+            0x00, 0x00, 0x01, 0x65, 0x88, 0x84
+        ])
+        let packet = VideoFramePacket(
+            flags: VideoFramePacket.flagConfig | VideoFramePacket.flagKeyframe,
+            ptsUs: 987_654,
+            annexBData: annexB
+        )
+        let encoded = packet.encode()
+        let decoded = VideoFramePacket.decode(from: encoded)
+        XCTAssertEqual(decoded, packet)
+
+        let nals = H264SampleBufferDecoder.splitAnnexBNALUnits(annexB)
+        XCTAssertEqual(nals.count, 3)
+        XCTAssertEqual(nals[0].first, 0x67)
+        XCTAssertEqual(nals[1].first, 0x68)
+        XCTAssertEqual(nals[2].first, 0x65)
+
+        let mediaMgr = MediaControlSyncManager()
+        mediaMgr.handleMediaState(MediaStatePayload(hasActiveSession: true, title: "Demo", artist: "Artist", isPlaying: true))
+        XCTAssertTrue(mediaMgr.mediaState.hasActiveSession)
+        XCTAssertEqual(mediaMgr.mediaState.title, "Demo")
+        mediaMgr.handleSessionEnded()
+        XCTAssertFalse(mediaMgr.mediaState.hasActiveSession)
+
+        let callMgr = CallSyncManager()
+        callMgr.handleCallState(CallStatePayload(state: .ringing, phoneNumber: "+15551234", canAnswer: true, canDecline: true))
+        XCTAssertEqual(callMgr.callState.state, .ringing)
+        callMgr.handleSessionEnded()
+        XCTAssertEqual(callMgr.callState.state, .idle)
+    }
 }

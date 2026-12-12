@@ -77,6 +77,43 @@ public final class ADBBridge: @unchecked Sendable {
         _ = runADB(arguments: ["-s", serial, "forward", "--remove", "tcp:\(localPort)"])
     }
 
+    public func queryDisplaySize(serial: String) -> (width: Int, height: Int)? {
+        guard let output = runADB(arguments: ["-s", serial, "shell", "wm", "size"]) else {
+            return nil
+        }
+        // Format: "Physical size: 1080x2340" or "Override size: ..."
+        for line in output.split(whereSeparator: \.isNewline).reversed() {
+            if let range = line.range(of: #"\d+x\d+"#, options: .regularExpression) {
+                let parts = line[range].split(separator: "x")
+                if parts.count == 2, let w = Int(parts[0]), let h = Int(parts[1]) {
+                    return (w, h)
+                }
+            }
+        }
+        return nil
+    }
+
+    public func sendTap(serial: String, x: Int, y: Int) {
+        _ = runADB(arguments: ["-s", serial, "shell", "input", "tap", "\(x)", "\(y)"])
+    }
+
+    public func sendSwipe(serial: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 180) {
+        _ = runADB(arguments: ["-s", serial, "shell", "input", "swipe", "\(x1)", "\(y1)", "\(x2)", "\(y2)", "\(durationMs)"])
+    }
+
+    public func sendKeyEvent(serial: String, keyCode: Int) {
+        _ = runADB(arguments: ["-s", serial, "shell", "input", "keyevent", "\(keyCode)"])
+    }
+
+    public func sendInputText(serial: String, text: String) {
+        let escaped = text
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: " ", with: "%s")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "'", with: "\\'")
+        _ = runADB(arguments: ["-s", serial, "shell", "input", "text", escaped])
+    }
+
     public static func parseDevicesOutput(_ raw: String) -> [ADBDeviceInfo] {
         var result: [ADBDeviceInfo] = []
         for line in raw.split(whereSeparator: \.isNewline) {

@@ -42,6 +42,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <string>12.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSUserNotificationAlertStyle</key>
+    <string>banner</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Conduit discovers and communicates directly with your paired Android devices over your local Wi-Fi network.</string>
     <key>NSBonjourServices</key>

@@ -3,18 +3,20 @@ import Foundation
 import UserNotifications
 
 @MainActor
-public final class NotificationSyncManager: NSObject, ObservableObject, @preconcurrency UNUserNotificationCenterDelegate {
+public final class NotificationSyncManager: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
     @Published public private(set) var notifications: [NotificationPostPayload] = []
     @Published public private(set) var appFilters: [NotificationAppFilterItem] = []
     @Published public private(set) var excludedPackages: Set<String> = []
     @Published public private(set) var syncOngoing: Bool = false
     @Published public private(set) var androidListenerEnabled: Bool = false
     @Published public private(set) var nativePermissionGranted: Bool = false
+    @Published public private(set) var lastBannerError: String?
     @Published public private(set) var iconPNGByPackage: [String: Data] = [:]
 
     private weak var linkManager: ConduitLinkManager?
     private var requestedIconPackages: Set<String> = []
     private var iconHashes: [String: String] = [:]
+    private var registeredCategories: [String: UNNotificationCategory] = [:]
     private let iconCacheDir: URL
 
     private var supportsUserNotifications: Bool {
@@ -34,16 +36,54 @@ public final class NotificationSyncManager: NSObject, ObservableObject, @preconc
         if supportsUserNotifications {
             let center = UNUserNotificationCenter.current()
             center.delegate = self
-            refreshNativeAuthorizationStatus()
+            center.getNotificationSettings { [weak self] settings in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    let authorized = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+                    self.nativePermissionGranted = authorized
+                    if settings.authorizationStatus == .notDetermined {
+                        self.requestNativeNotificationPermission(announceIfGranted: false)
+                    }
+                }
+            }
         }
     }
 
-    public func requestNativeNotificationPermission() {
+    public func requestNativeNotificationPermission(announceIfGranted: Bool = true) {
         guard supportsUserNotifications else { return }
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, _ in
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] granted, error in
             Task { @MainActor [weak self] in
-                self?.nativePermissionGranted = granted
+                guard let self else { return }
+                self.nativePermissionGranted = granted
+                if let error {
+                    self.lastBannerError = error.localizedDescription
+                } else {
+                    self.lastBannerError = nil
+                }
+                if granted && announceIfGranted {
+                    self.sendTestBanner()
+                }
             }
+        }
+    }
+
+    public func sendTestBanner() {
+        guard supportsUserNotifications else { return }
+        let content = UNMutableNotificationContent()
+        content.title = "Conduit Alerts Enabled"
+        content.body = "Incoming Android notifications will appear here."
+        content.sound = .default
+        let req = UNNotificationRequest(identifier: "conduit-test-\(UUID().uuidString)", content: content, trigger: nil)
+        UNUserNotificationCenter.current().add(req) { [weak self] error in
+            Task { @MainActor [weak self] in
+                self?.lastBannerError = error?.localizedDescription
+            }
+        }
+    }
+
+    public func openSystemNotificationSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=local.conduit.mac") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -258,12 +298,19 @@ public final class NotificationSyncManager: NSObject, ObservableObject, @preconc
                 intentIdentifiers: [],
                 options: [.customDismissAction]
             )
-            center.setNotificationCategories([category])
+            registeredCategories[categoryId] = category
+            center.setNotificationCategories(Set(registeredCategories.values))
             content.categoryIdentifier = categoryId
         }
 
         let req = UNNotificationRequest(identifier: payload.notifKey, content: content, trigger: nil)
-        center.add(req)
+        center.add(req) { [weak self] error in
+            if let error {
+                Task { @MainActor [weak self] in
+                    self?.lastBannerError = error.localizedDescription
+                }
+            }
+        }
     }
 
     // MARK: - UNUserNotificationCenterDelegate

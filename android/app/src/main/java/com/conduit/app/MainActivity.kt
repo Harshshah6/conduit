@@ -7,6 +7,7 @@ import android.net.Uri
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
 import android.util.Base64
@@ -17,6 +18,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -24,7 +26,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.automirrored.filled.*
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -58,8 +60,12 @@ import com.conduit.app.security.PairingVerificationState
 import com.conduit.app.security.TrustedMacDevice
 import com.conduit.app.security.TrustedMacStore
 import com.conduit.core.protocol.ClipboardContentKind
+import com.conduit.core.protocol.FilesListRespPayload
+import com.conduit.core.protocol.RemoteFileEntry
 import com.conduit.core.protocol.TransferDirection
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -354,6 +360,7 @@ fun ConduitRootScreen() {
                     records = transferRecords,
                     destTreeUri = destTreeUri,
                     onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
+                    onSendUris = { uris -> ConduitLinkService.sendFilesToMac(uris) },
                     onGrantFolder = { folderGrantLauncher.launch(null) },
                     onClearHistory = { ConduitLinkService.activeService?.fileTransferManager?.clearHistory() }
                 )
@@ -549,57 +556,306 @@ private fun FilesTab(
     records: List<AndroidTransferRecord>,
     destTreeUri: String?,
     onPickFiles: () -> Unit,
+    onSendUris: (List<Uri>) -> Unit,
     onGrantFolder: () -> Unit,
     onClearHistory: () -> Unit
 ) {
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                Button(onClick = onPickFiles, enabled = isConnected) {
-                    Icon(Icons.Default.UploadFile, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Send Files to Mac")
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
+    val fallbackManager = remember {
+        com.conduit.app.files.AndroidFileTransferManager(context.applicationContext, scope) {}
+    }
+    fun activeFileManager() = ConduitLinkService.activeService?.fileTransferManager ?: fallbackManager
+
+    var subMode by remember { mutableStateOf(0) } // 0 = Browse Storage, 1 = Transfers
+    var currentPath by remember { mutableStateOf("") }
+    var listing by remember { mutableStateOf<FilesListRespPayload?>(null) }
+    var isLoadingDir by remember { mutableStateOf(false) }
+    var selectedPaths by remember { mutableStateOf(setOf<String>()) }
+    var allFilesGranted by remember { mutableStateOf(activeFileManager().hasAllFilesAccess()) }
+
+    fun loadDir(path: String) {
+        currentPath = path
+        selectedPaths = emptySet()
+        isLoadingDir = true
+        scope.launch {
+            val resp = withContext(Dispatchers.IO) {
+                activeFileManager().listDirectory(path)
+            }
+            listing = resp
+            isLoadingDir = false
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        loadDir("")
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                allFilesGranted = activeFileManager().hasAllFilesAccess()
+                loadDir(currentPath)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
+
+    fun navigateUp() {
+        val cur = currentPath
+        when {
+            cur.isBlank() -> Unit
+            cur.startsWith("mediastore://tree/") -> {
+                val rel = cur.removePrefix("mediastore://tree/").trim('/')
+                if (rel.isEmpty()) loadDir("")
+                else {
+                    val parent = rel.substringBeforeLast('/', "")
+                    loadDir(if (parent.isEmpty()) "mediastore://tree/" else "mediastore://tree/$parent")
                 }
-                OutlinedButton(onClick = onGrantFolder) {
-                    Icon(Icons.Default.CreateNewFolder, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Grant Folder")
+            }
+            cur.startsWith("mediastore://") || cur.startsWith("saf://") -> loadDir("")
+            cur.startsWith("file://") -> {
+                val fsPath = cur.removePrefix("file://")
+                @Suppress("DEPRECATION")
+                val sdRoot = Environment.getExternalStorageDirectory().absolutePath
+                if (fsPath == sdRoot || fsPath == "/sdcard") loadDir("")
+                else {
+                    val parent = fsPath.substringBeforeLast('/', "")
+                    loadDir(if (parent.length <= 1) "" else "file://$parent")
                 }
+            }
+            else -> loadDir("")
+        }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        SingleChoiceSegmentedButtonRow(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+        ) {
+            SegmentedButton(
+                selected = subMode == 0,
+                onClick = { subMode = 0 },
+                shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2)
+            ) {
+                Text("Browse Storage")
+            }
+            SegmentedButton(
+                selected = subMode == 1,
+                onClick = { subMode = 1 },
+                shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2)
+            ) {
+                Text("Transfers (${records.size})")
             }
         }
 
-        item {
-            Text(
-                text = if (destTreeUri != null) {
-                    "Receiving folder: Granted SAF tree (Mac can also browse it)"
+        if (subMode == 0) {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Button(onClick = onPickFiles, enabled = isConnected) {
+                            Icon(Icons.Default.UploadFile, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Pick Files")
+                        }
+                        OutlinedButton(onClick = onGrantFolder) {
+                            Icon(Icons.Default.CreateNewFolder, contentDescription = null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Grant Folder")
+                        }
+                        if (BuildConfig.IS_DIRECT_FLAVOR && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !allFilesGranted) {
+                            OutlinedButton(onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(
+                                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                            Uri.fromParts("package", context.packageName, null)
+                                        )
+                                    )
+                                }
+                            }) {
+                                Text("All Files")
+                            }
+                        }
+                    }
+                }
+
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        if (currentPath.isNotBlank()) {
+                            IconButton(onClick = { navigateUp() }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Up")
+                            }
+                        }
+                        Text(
+                            text = currentPath.ifBlank { "Android Storage Root" },
+                            style = MaterialTheme.typography.titleSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(onClick = { loadDir(currentPath) }) {
+                            Icon(Icons.Default.Refresh, contentDescription = "Refresh")
+                        }
+                    }
+                }
+
+                if (selectedPaths.isNotEmpty()) {
+                    item {
+                        Button(
+                            onClick = {
+                                val uris = selectedPaths.mapNotNull { p ->
+                                    when {
+                                        p.startsWith("content://") -> Uri.parse(p)
+                                        p.startsWith("file://") -> Uri.fromFile(java.io.File(p.removePrefix("file://")))
+                                        else -> null
+                                    }
+                                }
+                                if (uris.isNotEmpty()) {
+                                    onSendUris(uris)
+                                    selectedPaths = emptySet()
+                                    subMode = 1
+                                    Toast.makeText(context, "Sending ${uris.size} item(s) to Mac", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            enabled = isConnected,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null)
+                            Spacer(Modifier.width(8.dp))
+                            Text(if (isConnected) "Send Selected (${selectedPaths.size}) to Mac" else "Connect to Mac to Send")
+                        }
+                    }
+                }
+
+                listing?.notice?.let { msg ->
+                    item {
+                        OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                            Text(msg, modifier = Modifier.padding(10.dp), style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+
+                if (isLoadingDir) {
+                    item {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
                 } else {
-                    "Receiving folder: Downloads/Conduit (default)"
-                },
-                style = MaterialTheme.typography.bodySmall
-            )
-        }
-
-        item {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("Transfer History", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
-                if (records.isNotEmpty()) {
-                    TextButton(onClick = onClearHistory) { Text("Clear") }
+                    val entries = listing?.entries.orEmpty()
+                    if (entries.isEmpty()) {
+                        item {
+                            Text("Folder is empty.", style = MaterialTheme.typography.bodySmall)
+                        }
+                    } else {
+                        items(entries, key = { it.path }) { entry ->
+                            LocalStorageEntryRow(
+                                entry = entry,
+                                isSelected = selectedPaths.contains(entry.path),
+                                onOpenDir = { loadDir(entry.path) },
+                                onToggleSelect = {
+                                    selectedPaths = if (selectedPaths.contains(entry.path)) {
+                                        selectedPaths - entry.path
+                                    } else {
+                                        selectedPaths + entry.path
+                                    }
+                                }
+                            )
+                        }
+                    }
                 }
-            }
-        }
-
-        if (records.isEmpty()) {
-            item {
-                Text("No transfers yet. Pick files on Android or drag files in Conduit on Mac.", style = MaterialTheme.typography.bodySmall)
+                item { Spacer(Modifier.height(16.dp)) }
             }
         } else {
-            items(records, key = { it.transferId }) { rec ->
-                TransferRowCard(rec)
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                item {
+                    Text(
+                        text = if (destTreeUri != null) {
+                            "Receiving folder: Granted SAF tree"
+                        } else {
+                            "Receiving folder: Downloads/Conduit (or browsed folder)"
+                        },
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Transfer History", style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                        if (records.isNotEmpty()) {
+                            TextButton(onClick = onClearHistory) { Text("Clear") }
+                        }
+                    }
+                }
+
+                if (records.isEmpty()) {
+                    item {
+                        Text("No transfers yet. Browse storage above or drag files in Conduit on Mac.", style = MaterialTheme.typography.bodySmall)
+                    }
+                } else {
+                    items(records, key = { it.transferId }) { rec ->
+                        TransferRowCard(rec)
+                    }
+                }
+                item { Spacer(Modifier.height(16.dp)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LocalStorageEntryRow(
+    entry: RemoteFileEntry,
+    isSelected: Boolean,
+    onOpenDir: () -> Unit,
+    onToggleSelect: () -> Unit
+) {
+    OutlinedCard(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable {
+                if (entry.isDir) onOpenDir() else onToggleSelect()
+            }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                imageVector = if (entry.isDir) Icons.Default.Folder else Icons.Default.InsertDriveFile,
+                contentDescription = null,
+                tint = if (entry.isDir) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(entry.name, style = MaterialTheme.typography.bodyMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (!entry.isDir) {
+                    Text(formatBytes(entry.sizeBytes), style = MaterialTheme.typography.bodySmall)
+                }
+            }
+            if (entry.isDir) {
+                Icon(Icons.Default.ChevronRight, contentDescription = null)
+            } else {
+                Checkbox(checked = isSelected, onCheckedChange = { onToggleSelect() })
             }
         }
     }
@@ -607,17 +863,28 @@ private fun FilesTab(
 
 @Composable
 private fun TransferRowCard(rec: AndroidTransferRecord) {
+    val isDone = rec.status == AndroidTransferStatus.COMPLETED
+    val isFailed = rec.status == AndroidTransferStatus.FAILED
     OutlinedCard(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Icon(
-                    imageVector = if (rec.direction == TransferDirection.UPLOAD) Icons.Default.ArrowUpward else Icons.Default.ArrowDownward,
+                    imageVector = when {
+                        isDone -> Icons.Default.CheckCircle
+                        isFailed -> Icons.Default.ErrorOutline
+                        rec.direction == TransferDirection.UPLOAD -> Icons.Default.ArrowUpward
+                        else -> Icons.Default.ArrowDownward
+                    },
                     contentDescription = null,
-                    tint = if (rec.status == AndroidTransferStatus.COMPLETED) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.secondary
+                    tint = when {
+                        isDone -> MaterialTheme.colorScheme.primary
+                        isFailed -> MaterialTheme.colorScheme.error
+                        else -> MaterialTheme.colorScheme.secondary
+                    }
                 )
                 Spacer(Modifier.width(8.dp))
                 Text(rec.fileName, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                if (rec.status == AndroidTransferStatus.COMPLETED && rec.sha256 != null) {
+                if (isDone && rec.sha256 != null) {
                     Text("SHA-256 ✓", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                 }
             }
@@ -627,7 +894,8 @@ private fun TransferRowCard(rec: AndroidTransferRecord) {
             }
             Text(
                 text = "${rec.status.name.lowercase().replaceFirstChar { it.uppercase() }} • ${formatBytes(rec.bytesTransferred)} / ${formatBytes(rec.totalBytes)}",
-                style = MaterialTheme.typography.bodySmall
+                style = MaterialTheme.typography.bodySmall,
+                color = if (isFailed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
             )
             if (rec.errorMessage != null) {
                 Text(rec.errorMessage, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
@@ -1147,6 +1415,38 @@ private fun SettingsTab(localDeviceId: String) {
                         )
                     )
                 }) { Text(if (phoneGranted) "Granted" else "Grant") }
+            }
+        }
+
+        if (BuildConfig.IS_DIRECT_FLAVOR && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            var allFiles by remember { mutableStateOf(Environment.isExternalStorageManager()) }
+            DisposableEffect(lifecycleOwner) {
+                val obs = LifecycleEventObserver { _, ev ->
+                    if (ev == Lifecycle.Event.ON_RESUME) allFiles = Environment.isExternalStorageManager()
+                }
+                lifecycleOwner.lifecycle.addObserver(obs)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+            }
+            OutlinedCard(modifier = Modifier.fillMaxWidth()) {
+                Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("All Files Access (/sdcard)", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            if (allFiles) "Granted — full Internal Storage browser active" else "Optional — browse every folder in /storage/emulated/0",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                    TextButton(onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(
+                                    Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                    Uri.fromParts("package", context.packageName, null)
+                                )
+                            )
+                        }
+                    }) { Text(if (allFiles) "Granted" else "Configure") }
+                }
             }
         }
 

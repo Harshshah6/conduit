@@ -12,15 +12,12 @@ public final class MirrorSyncManager: ObservableObject {
     @Published public var targetFPS: Int = 30
     @Published public var bitrateBps: Int = 4_000_000
 
-    public let displayLayer = AVSampleBufferDisplayLayer()
-    private let decoder = H264SampleBufferDecoder()
+    public let broadcaster = VideoDisplayBroadcaster()
     private let adbInputQueue = DispatchQueue(label: "local.conduit.adb.input")
     private weak var linkManager: ConduitLinkManager?
     private var cachedADBPhysicalSize: (width: Int, height: Int)?
 
-    public init() {
-        displayLayer.videoGravity = .resizeAspect
-    }
+    public init() {}
 
     public func attach(to manager: ConduitLinkManager) {
         self.linkManager = manager
@@ -36,14 +33,12 @@ public final class MirrorSyncManager: ObservableObject {
         statusMessage = nil
         framesDecoded = 0
         cachedADBPhysicalSize = nil
-        decoder.reset()
-        displayLayer.flushAndRemoveImage()
+        broadcaster.reset()
     }
 
     public func startMirroring() {
         guard let session = linkManager?.activeTransportSession else { return }
-        decoder.reset()
-        displayLayer.flushAndRemoveImage()
+        broadcaster.reset()
         framesDecoded = 0
         awaitingConsent = true
         statusMessage = "Requesting Android screen capture…"
@@ -75,8 +70,7 @@ public final class MirrorSyncManager: ObservableObject {
         isStreaming = false
         awaitingConsent = false
         statusMessage = "Mirroring stopped"
-        decoder.reset()
-        displayLayer.flushAndRemoveImage()
+        broadcaster.reset()
         linkManager?.activeTransportSession?.sendEnvelope(
             ConduitEnvelope(type: ConduitMessageType.mirrorStop, payload: EmptyPayload()),
             streamId: 0
@@ -93,20 +87,16 @@ public final class MirrorSyncManager: ObservableObject {
     }
 
     public func handleVideoFrame(_ packet: VideoFramePacket) {
-        decoder.processPacket(
+        broadcaster.enqueuePacket(
             packet,
             onFormatChanged: { [weak self] newSize in
                 self?.videoSize = newSize
             },
-            onSampleBuffer: { [weak self] sbuf in
+            onFrameDecoded: { [weak self] in
                 guard let self else { return }
                 self.framesDecoded += 1
                 self.isStreaming = true
                 self.awaitingConsent = false
-                if self.displayLayer.status == .failed {
-                    self.displayLayer.flush()
-                }
-                self.displayLayer.enqueue(sbuf)
             }
         )
     }

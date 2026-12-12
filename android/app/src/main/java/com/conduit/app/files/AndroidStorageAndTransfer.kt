@@ -91,6 +91,7 @@ class AndroidFileTransferManager(
         val fileName: String,
         val mimeType: String,
         val duplicatePolicy: DuplicateFilePolicy,
+        val targetRemotePath: String,
         val tempFile: File,
         val outStream: FileOutputStream,
         val hasher: MessageDigest,
@@ -109,6 +110,7 @@ class AndroidFileTransferManager(
     private val inboundByStream = mutableMapOf<UInt, InboundState>()
     private val inboundStreamByTransfer = mutableMapOf<String, UInt>()
     private val outboundByTransfer = mutableMapOf<String, OutboundState>()
+    private val recordsLock = Any()
     private var nextStreamId: UInt = 1000u
     private var seqCounter: UInt = 1u
 
@@ -131,9 +133,51 @@ class AndroidFileTransferManager(
         saveHistory(active)
     }
 
+    fun hasAllFilesAccess(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
+            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager())
+
+    fun defaultBrowsePath(): String {
+        if (hasAllFilesAccess()) {
+            @Suppress("DEPRECATION")
+            val sdcard = Environment.getExternalStorageDirectory()
+            if (sdcard.exists() && sdcard.canRead()) {
+                return "file://${sdcard.absolutePath}"
+            }
+        }
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) "mediastore://tree/" else ""
+    }
+
     fun listDirectory(path: String): FilesListRespPayload {
         if (path.isBlank()) {
             val roots = mutableListOf<RemoteFileEntry>()
+
+            if (hasAllFilesAccess()) {
+                @Suppress("DEPRECATION")
+                val sdcard = Environment.getExternalStorageDirectory()
+                if (sdcard.exists() && sdcard.canRead()) {
+                    roots += RemoteFileEntry(
+                        name = "Internal Storage",
+                        path = "file://${sdcard.absolutePath}",
+                        isDir = true,
+                        sizeBytes = 0,
+                        mimeType = "inode/directory",
+                        modifiedMs = sdcard.lastModified(),
+                        canWrite = sdcard.canWrite()
+                    )
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                roots += RemoteFileEntry(
+                    name = "Internal Storage (MediaStore Folders)",
+                    path = "mediastore://tree/",
+                    isDir = true,
+                    sizeBytes = 0,
+                    mimeType = "inode/directory",
+                    modifiedMs = System.currentTimeMillis(),
+                    canWrite = false
+                )
+            }
+
             roots += RemoteFileEntry(
                 name = "Downloads (MediaStore)",
                 path = "mediastore://downloads",
@@ -179,32 +223,18 @@ class AndroidFileTransferManager(
                 }
             }
 
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q ||
-                (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Environment.isExternalStorageManager())
-            ) {
-                @Suppress("DEPRECATION")
-                val sdcard = Environment.getExternalStorageDirectory()
-                if (sdcard.exists() && sdcard.canRead()) {
-                    roots += RemoteFileEntry(
-                        name = "Internal Storage (/sdcard)",
-                        path = "file://${sdcard.absolutePath}",
-                        isDir = true,
-                        sizeBytes = 0,
-                        mimeType = "inode/directory",
-                        modifiedMs = sdcard.lastModified(),
-                        canWrite = sdcard.canWrite()
-                    )
-                }
+            val notice = when {
+                hasAllFilesAccess() -> null
+                context.contentResolver.persistedUriPermissions.isEmpty() ->
+                    "Browse Internal Storage folders via MediaStore, grant a folder via SAF, or grant All Files Access in Direct APK for raw /sdcard access."
+                else -> null
             }
-
-            val notice = if (context.contentResolver.persistedUriPermissions.isEmpty()) {
-                "Showing MediaStore collections. Grant a folder in Android Conduit → Files to browse arbitrary folders."
-            } else null
 
             return FilesListRespPayload(path = "", entries = roots, notice = notice)
         }
 
         return when {
+            path.startsWith("mediastore://tree/") -> listMediaStoreTree(path.removePrefix("mediastore://tree/"))
             path == "mediastore://downloads" -> queryMediaStoreDownloads()
             path == "mediastore://images" -> queryMediaStoreMedia(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
             path == "mediastore://videos" -> queryMediaStoreMedia(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video/*")
@@ -321,6 +351,7 @@ class AndroidFileTransferManager(
             fileName = offer.fileName,
             mimeType = offer.mimeType,
             duplicatePolicy = offer.duplicatePolicy,
+            targetRemotePath = offer.remotePath,
             tempFile = tempFile,
             outStream = out,
             hasher = MessageDigest.getInstance("SHA-256")
@@ -418,7 +449,7 @@ class AndroidFileTransferManager(
                 return
             }
 
-            val savedUri = commitReceivedFileToStorage(state.tempFile, state.fileName, state.mimeType)
+            val savedUri = commitReceivedFileToStorage(state.tempFile, state.fileName, state.mimeType, state.targetRemotePath)
             state.tempFile.delete()
 
             if (savedUri != null) {
@@ -544,7 +575,45 @@ class AndroidFileTransferManager(
         }
     }
 
-    private fun commitReceivedFileToStorage(tempFile: File, fileName: String, mimeType: String): Uri? {
+    private fun commitReceivedFileToStorage(
+        tempFile: File,
+        fileName: String,
+        mimeType: String,
+        targetRemotePath: String = ""
+    ): Uri? {
+        // 0. If Mac uploaded into a specific writable folder in the remote browser, save right there
+        if (targetRemotePath.startsWith("file://")) {
+            val targetDir = File(targetRemotePath.removePrefix("file://"))
+            if (targetDir.isDirectory && targetDir.canWrite()) {
+                val savedDirect = runCatching {
+                    val dest = resolveUniqueLocalFile(targetDir, fileName)
+                    tempFile.inputStream().use { input ->
+                        FileOutputStream(dest).use { output -> input.copyTo(output) }
+                    }
+                    Uri.fromFile(dest)
+                }.getOrNull()
+                if (savedDirect != null) return savedDirect
+            }
+        } else if (targetRemotePath.startsWith("saf://")) {
+            val raw = targetRemotePath.removePrefix("saf://")
+            val parts = raw.split("::", limit = 2)
+            if (parts.size == 2) {
+                val treeUri = Uri.parse(Uri.decode(parts[0]))
+                val docId = Uri.decode(parts[1])
+                val savedInFolder = runCatching {
+                    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    val destUri = DocumentsContract.createDocument(context.contentResolver, parentDocUri, mimeType, fileName)
+                    if (destUri != null) {
+                        context.contentResolver.openOutputStream(destUri)?.use { out ->
+                            tempFile.inputStream().use { it.copyTo(out) }
+                        }
+                    }
+                    destUri
+                }.getOrNull()
+                if (savedInFolder != null) return savedInFolder
+            }
+        }
+
         // 1. Prefer user-chosen SAF destination folder if set
         val treeStr = TransferStateHolder.customDestinationTreeUri.value
         if (!treeStr.isNullOrBlank()) {
@@ -596,6 +665,104 @@ class AndroidFileTransferManager(
         val dest = File(dir, fileName)
         tempFile.copyTo(dest, overwrite = true)
         return Uri.fromFile(dest)
+    }
+
+    private fun resolveUniqueLocalFile(dir: File, name: String): File {
+        var candidate = File(dir, name)
+        if (!candidate.exists()) return candidate
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var index = 2
+        while (candidate.exists()) {
+            candidate = File(dir, "$base ($index)$ext")
+            index++
+        }
+        return candidate
+    }
+
+    private fun listMediaStoreTree(relDirRaw: String): FilesListRespPayload {
+        val cleanRel = relDirRaw.trim('/').let { if (it.isEmpty()) "" else "$it/" }
+        val folders = LinkedHashMap<String, Long>()
+        val files = mutableListOf<RemoteFileEntry>()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val collection = MediaStore.Files.getContentUri("external")
+            val projection = arrayOf(
+                MediaStore.Files.FileColumns._ID,
+                MediaStore.Files.FileColumns.DISPLAY_NAME,
+                MediaStore.Files.FileColumns.MIME_TYPE,
+                MediaStore.Files.FileColumns.SIZE,
+                MediaStore.Files.FileColumns.DATE_MODIFIED,
+                MediaStore.MediaColumns.RELATIVE_PATH
+            )
+            val selection = if (cleanRel.isEmpty()) null else "${MediaStore.MediaColumns.RELATIVE_PATH} LIKE ?"
+            val args = if (cleanRel.isEmpty()) null else arrayOf("$cleanRel%")
+
+            runCatching {
+                context.contentResolver.query(
+                    collection,
+                    projection,
+                    selection,
+                    args,
+                    "${MediaStore.Files.FileColumns.DATE_MODIFIED} DESC"
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
+                    val nameIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DISPLAY_NAME)
+                    val mimeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.MIME_TYPE)
+                    val sizeIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.SIZE)
+                    val dateIdx = cursor.getColumnIndex(MediaStore.Files.FileColumns.DATE_MODIFIED)
+                    val relIdx = cursor.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+
+                    while (cursor.moveToNext()) {
+                        val rel = if (relIdx >= 0) cursor.getString(relIdx).orEmpty() else ""
+                        if (!rel.startsWith(cleanRel)) continue
+                        val remainder = rel.removePrefix(cleanRel).trim('/')
+                        val modMs = if (dateIdx >= 0) cursor.getLong(dateIdx) * 1000L else 0L
+
+                        if (remainder.isNotEmpty()) {
+                            val topFolder = remainder.substringBefore('/')
+                            val prev = folders[topFolder] ?: 0L
+                            if (modMs > prev) folders[topFolder] = modMs
+                        } else if (files.size < 300) {
+                            val id = cursor.getLong(idIdx)
+                            val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: "file_$id" else "file_$id"
+                            val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "application/octet-stream" else "application/octet-stream"
+                            val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                            val itemUri = Uri.withAppendedPath(collection, id.toString())
+                            files += RemoteFileEntry(
+                                name = name,
+                                path = itemUri.toString(),
+                                isDir = false,
+                                sizeBytes = size,
+                                mimeType = mime,
+                                modifiedMs = modMs,
+                                canWrite = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val dirEntries = folders.entries
+            .sortedBy { it.key.lowercase() }
+            .map { (folderName, modMs) ->
+                RemoteFileEntry(
+                    name = folderName,
+                    path = "mediastore://tree/${cleanRel}$folderName",
+                    isDir = true,
+                    sizeBytes = 0L,
+                    mimeType = "inode/directory",
+                    modifiedMs = modMs,
+                    canWrite = false
+                )
+            }
+        val sortedFiles = files.sortedBy { it.name.lowercase() }
+        return FilesListRespPayload(
+            path = "mediastore://tree/${cleanRel.trimEnd('/')}",
+            entries = dirEntries + sortedFiles
+        )
     }
 
     private fun queryMediaStoreDownloads(): FilesListRespPayload {
@@ -691,7 +858,15 @@ class AndroidFileTransferManager(
 
     private fun listLocalFileDir(absPath: String, displayPath: String = "file://$absPath"): FilesListRespPayload {
         val dir = File(absPath)
-        val children = dir.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() })).orEmpty()
+        val rawChildren = dir.listFiles()
+        if (rawChildren == null) {
+            return FilesListRespPayload(
+                path = displayPath,
+                entries = emptyList(),
+                notice = "Android scoped storage blocked direct reading of $absPath. Grant All Files Access (Direct APK) or browse via MediaStore / SAF."
+            )
+        }
+        val children = rawChildren.sortedWith(compareBy({ !it.isDirectory }, { it.name.lowercase() }))
         val entries = children.map { f ->
             RemoteFileEntry(
                 name = f.name,
@@ -741,39 +916,48 @@ class AndroidFileTransferManager(
     }
 
     private fun upsertRecord(record: AndroidTransferRecord) {
-        val current = TransferStateHolder.records.value.filterNot { it.transferId == record.transferId }
-        saveHistory(listOf(record) + current)
+        synchronized(recordsLock) {
+            val current = TransferStateHolder.records.value.filterNot { it.transferId == record.transferId }
+            saveHistory(listOf(record) + current)
+        }
     }
 
     private fun updateProgress(transferId: String, bytes: Long) {
-        val list = TransferStateHolder.records.value.map {
-            if (it.transferId == transferId) it.copy(bytesTransferred = bytes, status = AndroidTransferStatus.TRANSFERRING, updatedAtMs = System.currentTimeMillis())
-            else it
+        synchronized(recordsLock) {
+            val list = TransferStateHolder.records.value.map {
+                if (it.transferId == transferId && it.status != AndroidTransferStatus.COMPLETED && it.status != AndroidTransferStatus.FAILED) {
+                    it.copy(bytesTransferred = bytes, status = AndroidTransferStatus.TRANSFERRING, updatedAtMs = System.currentTimeMillis())
+                } else it
+            }
+            TransferStateHolder.setRecords(list)
         }
-        TransferStateHolder.setRecords(list)
     }
 
     private fun updateStatus(transferId: String, status: AndroidTransferStatus, error: String? = null) {
-        val list = TransferStateHolder.records.value.map {
-            if (it.transferId == transferId) it.copy(status = status, errorMessage = error ?: it.errorMessage, updatedAtMs = System.currentTimeMillis())
-            else it
+        synchronized(recordsLock) {
+            val list = TransferStateHolder.records.value.map {
+                if (it.transferId == transferId) it.copy(status = status, errorMessage = error ?: it.errorMessage, updatedAtMs = System.currentTimeMillis())
+                else it
+            }
+            saveHistory(list)
         }
-        saveHistory(list)
     }
 
     private fun updateCompleted(transferId: String, bytes: Long, sha256: String, uri: String?) {
-        val list = TransferStateHolder.records.value.map {
-            if (it.transferId == transferId) {
-                it.copy(
-                    bytesTransferred = maxOf(it.bytesTransferred, bytes),
-                    status = AndroidTransferStatus.COMPLETED,
-                    sha256 = sha256,
-                    localUriOrPath = uri ?: it.localUriOrPath,
-                    updatedAtMs = System.currentTimeMillis()
-                )
-            } else it
+        synchronized(recordsLock) {
+            val list = TransferStateHolder.records.value.map {
+                if (it.transferId == transferId) {
+                    it.copy(
+                        bytesTransferred = maxOf(it.bytesTransferred, bytes),
+                        status = AndroidTransferStatus.COMPLETED,
+                        sha256 = sha256,
+                        localUriOrPath = uri ?: it.localUriOrPath,
+                        updatedAtMs = System.currentTimeMillis()
+                    )
+                } else it
+            }
+            saveHistory(list)
         }
-        saveHistory(list)
     }
 
     private fun loadHistory() {

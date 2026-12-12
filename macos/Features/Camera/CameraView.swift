@@ -27,7 +27,7 @@ public struct CameraView: View {
                     Color.black
                     if cameraManager.isStreaming || cameraManager.framesDecoded > 0 {
                         SampleBufferVideoView(
-                            displayLayer: cameraManager.displayLayer,
+                            broadcaster: cameraManager.broadcaster,
                             videoSize: cameraManager.videoSize
                         )
                     } else {
@@ -133,7 +133,7 @@ public struct CameraView: View {
         let content = ZStack {
             Color.black
             SampleBufferVideoView(
-                displayLayer: cameraManager.displayLayer,
+                broadcaster: cameraManager.broadcaster,
                 videoSize: aspect
             )
         }

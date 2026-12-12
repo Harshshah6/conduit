@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -12,9 +14,35 @@ android {
         applicationId = "com.conduit.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = 5
+        versionName = "0.5.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    val keystoreProps = Properties().apply {
+        val propsFile = rootProject.file("keystore.properties")
+        if (propsFile.exists()) {
+            propsFile.inputStream().use { load(it) }
+        }
+    }
+    val ksPath = System.getenv("CONDUIT_KEYSTORE_PATH") ?: keystoreProps.getProperty("storeFile")
+    val ksPass = System.getenv("CONDUIT_KEYSTORE_PASSWORD") ?: keystoreProps.getProperty("storePassword")
+    val ksAlias = System.getenv("CONDUIT_KEY_ALIAS") ?: keystoreProps.getProperty("keyAlias")
+    val ksKeyPass = System.getenv("CONDUIT_KEY_PASSWORD") ?: keystoreProps.getProperty("keyPassword") ?: ksPass
+    val hasReleaseSigning = !ksPath.isNullOrBlank() &&
+        !ksPass.isNullOrBlank() &&
+        !ksAlias.isNullOrBlank() &&
+        file(ksPath).exists()
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(ksPath!!)
+                storePassword = ksPass
+                keyAlias = ksAlias
+                keyPassword = ksKeyPass
+            }
+        }
     }
 
     flavorDimensions += "distribution"
@@ -32,6 +60,9 @@ android {
 
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

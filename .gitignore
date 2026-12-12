@@ -36,6 +36,7 @@ android/captures/
 *.class
 *.keystore
 *.jks
+android/keystore.properties
 !android/gradle/wrapper/gradle-wrapper.jar
 
 # Local secrets & logs

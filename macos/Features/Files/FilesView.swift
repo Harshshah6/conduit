@@ -333,12 +333,43 @@ public struct FilesView: View {
     private func navigateUp() {
         let cur = linkManager.currentRemotePath
         guard !cur.isEmpty else { return }
-        if !cur.contains("/") {
-            linkManager.browseRemoteDirectory(path: "")
-        } else {
-            let parent = (cur as NSString).deletingLastPathComponent
-            linkManager.browseRemoteDirectory(path: parent == "/" ? "" : parent)
+
+        if cur.hasPrefix("mediastore://tree/") {
+            let rel = String(cur.dropFirst("mediastore://tree/".count)).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if rel.isEmpty {
+                linkManager.browseRemoteDirectory(path: "")
+            } else {
+                let parentRel = (rel as NSString).deletingLastPathComponent
+                let nextPath = parentRel.isEmpty ? "mediastore://tree/" : "mediastore://tree/\(parentRel)"
+                linkManager.browseRemoteDirectory(path: nextPath)
+            }
+            return
         }
+
+        if cur.hasPrefix("mediastore://") {
+            linkManager.browseRemoteDirectory(path: "")
+            return
+        }
+
+        if cur.hasPrefix("file://") {
+            let fsPath = String(cur.dropFirst("file://".count))
+            // Stop at internal storage mount root so we don't try listing /storage/emulated
+            if fsPath == "/storage/emulated/0" || fsPath == "/sdcard" || !fsPath.contains("/") {
+                linkManager.browseRemoteDirectory(path: "")
+            } else {
+                let parent = (fsPath as NSString).deletingLastPathComponent
+                linkManager.browseRemoteDirectory(path: parent.count <= 1 ? "" : "file://\(parent)")
+            }
+            return
+        }
+
+        if cur.hasPrefix("saf://") {
+            // Return to root from SAF folder view unless deeper
+            linkManager.browseRemoteDirectory(path: "")
+            return
+        }
+
+        linkManager.browseRemoteDirectory(path: "")
     }
 
     private func openUploadPanel() {

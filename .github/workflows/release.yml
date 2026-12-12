@@ -129,6 +129,25 @@ jobs:
           (set +o pipefail; yes | "$SDKMANAGER" --licenses >/dev/null || true)
           "$SDKMANAGER" --install "platforms;android-37.0" "build-tools;36.0.0" "platform-tools"
 
+      - name: Prepare Android release signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ -n "$KEYSTORE_B64" && -n "$KEYSTORE_PASS" && -n "$KEY_ALIAS" ]]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/conduit-release.jks"
+            printf '%s' "$KEYSTORE_B64" | base64 --decode > "$KEYSTORE_FILE"
+            echo "CONDUIT_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "CONDUIT_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "CONDUIT_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "CONDUIT_KEY_PASSWORD=${KEY_PASS:-$KEYSTORE_PASS}" >> "$GITHUB_ENV"
+            echo "Android release signing configured (alias: $KEY_ALIAS)"
+          else
+            echo "ANDROID_KEYSTORE_BASE64 not configured; release APKs will remain unsigned."
+          fi
+
       - name: Run Android unit tests
         working-directory: android
         run: |
@@ -144,9 +163,23 @@ jobs:
           mkdir -p dist
           cp android/app/build/outputs/apk/play/debug/app-play-debug.apk dist/Conduit-Android-play-debug.apk
           cp android/app/build/outputs/apk/direct/debug/app-direct-debug.apk dist/Conduit-Android-direct-debug.apk
-          cp android/app/build/outputs/apk/play/release/app-play-release-unsigned.apk dist/Conduit-Android-play-release-unsigned.apk
-          cp android/app/build/outputs/apk/direct/release/app-direct-release-unsigned.apk dist/Conduit-Android-direct-release-unsigned.apk
+
+          if [[ -f android/app/build/outputs/apk/play/release/app-play-release.apk ]]; then
+            cp android/app/build/outputs/apk/play/release/app-play-release.apk dist/Conduit-Android-play-release.apk
+          else
+            cp android/app/build/outputs/apk/play/release/app-play-release-unsigned.apk dist/Conduit-Android-play-release-unsigned.apk
+          fi
+
+          if [[ -f android/app/build/outputs/apk/direct/release/app-direct-release.apk ]]; then
+            cp android/app/build/outputs/apk/direct/release/app-direct-release.apk dist/Conduit-Android-direct-release.apk
+          else
+            cp android/app/build/outputs/apk/direct/release/app-direct-release-unsigned.apk dist/Conduit-Android-direct-release-unsigned.apk
+          fi
           ls -lh dist/
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/conduit-release.jks"
 
       - name: Upload Android build artifacts
         uses: actions/upload-artifact@v4

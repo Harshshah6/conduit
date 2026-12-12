@@ -117,7 +117,7 @@ public struct MirroringView: View {
             Color.black
             if mirrorManager.isStreaming || mirrorManager.framesDecoded > 0 {
                 SampleBufferVideoView(
-                    displayLayer: mirrorManager.displayLayer,
+                    broadcaster: mirrorManager.broadcaster,
                     videoSize: mirrorManager.videoSize,
                     onTapNormalized: { nx, ny in
                         mirrorManager.sendNormalizedTap(nx: nx, ny: ny)
@@ -181,7 +181,7 @@ public struct MirroringView: View {
 
     private func openDedicatedMirrorWindow() {
         let content = SampleBufferVideoView(
-            displayLayer: mirrorManager.displayLayer,
+            broadcaster: mirrorManager.broadcaster,
             videoSize: mirrorManager.videoSize,
             onTapNormalized: { nx, ny in mirrorManager.sendNormalizedTap(nx: nx, ny: ny) },
             onSwipeNormalized: { x1, y1, x2, y2 in mirrorManager.sendNormalizedSwipe(nx1: x1, ny1: y1, nx2: x2, ny2: y2) }

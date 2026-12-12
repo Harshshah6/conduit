@@ -418,15 +418,53 @@ public final class FileTransferManager: ObservableObject {
                         rec.updatedAt = Date()
                         upsertRecord(rec)
                     }
+                    linkManager?.activeTransportSession?.sendEnvelope(
+                        ConduitEnvelope(
+                            type: ConduitMessageType.filesTransferComplete,
+                            payload: FileTransferCompletePayload(
+                                transferId: complete.transferId,
+                                fileSha256: digestHex,
+                                verified: true,
+                                bytesTransferred: state.bytesReceived
+                            )
+                        ),
+                        streamId: 0
+                    )
                     downloadCallbacks.removeValue(forKey: complete.transferId)?(.success(state.finalURL))
                 } catch {
                     updateRecordStatus(complete.transferId, status: .failed, errorMessage: error.localizedDescription)
+                    linkManager?.activeTransportSession?.sendEnvelope(
+                        ConduitEnvelope(
+                            type: ConduitMessageType.filesTransferComplete,
+                            payload: FileTransferCompletePayload(
+                                transferId: complete.transferId,
+                                fileSha256: digestHex,
+                                verified: false,
+                                bytesTransferred: state.bytesReceived,
+                                errorMessage: error.localizedDescription
+                            )
+                        ),
+                        streamId: 0
+                    )
                     downloadCallbacks.removeValue(forKey: complete.transferId)?(.failure(error))
                 }
             } else {
                 try? FileManager.default.removeItem(at: state.tempURL)
                 let msg = complete.errorMessage ?? "Whole-file SHA-256 mismatch"
                 updateRecordStatus(complete.transferId, status: .failed, errorMessage: msg)
+                linkManager?.activeTransportSession?.sendEnvelope(
+                    ConduitEnvelope(
+                        type: ConduitMessageType.filesTransferComplete,
+                        payload: FileTransferCompletePayload(
+                            transferId: complete.transferId,
+                            fileSha256: digestHex,
+                            verified: false,
+                            bytesTransferred: state.bytesReceived,
+                            errorMessage: msg
+                        )
+                    ),
+                    streamId: 0
+                )
                 downloadCallbacks.removeValue(forKey: complete.transferId)?(.failure(
                     NSError(domain: "ConduitFiles", code: -6, userInfo: [NSLocalizedDescriptionKey: msg])
                 ))

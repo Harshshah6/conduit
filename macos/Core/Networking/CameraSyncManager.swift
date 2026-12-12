@@ -11,13 +11,10 @@ public final class CameraSyncManager: ObservableObject {
     @Published public var resolutionPreset: String = "720p"
     @Published public var targetFPS: Int = 30
 
-    public let displayLayer = AVSampleBufferDisplayLayer()
-    private let decoder = H264SampleBufferDecoder()
+    public let broadcaster = VideoDisplayBroadcaster()
     private weak var linkManager: ConduitLinkManager?
 
-    public init() {
-        displayLayer.videoGravity = .resizeAspect
-    }
+    public init() {}
 
     public func attach(to manager: ConduitLinkManager) {
         self.linkManager = manager
@@ -27,14 +24,12 @@ public final class CameraSyncManager: ObservableObject {
         isStreaming = false
         statusMessage = nil
         framesDecoded = 0
-        decoder.reset()
-        displayLayer.flushAndRemoveImage()
+        broadcaster.reset()
     }
 
     public func startCamera() {
         guard let session = linkManager?.activeTransportSession else { return }
-        decoder.reset()
-        displayLayer.flushAndRemoveImage()
+        broadcaster.reset()
         framesDecoded = 0
         statusMessage = "Starting Android camera…"
         let dims: (Int, Int) = resolutionPreset == "480p" ? (640, 480) : (1280, 720)
@@ -50,8 +45,7 @@ public final class CameraSyncManager: ObservableObject {
     public func switchLens(to nextLens: CameraLens) {
         lens = nextLens
         guard isStreaming, let session = linkManager?.activeTransportSession else { return }
-        decoder.reset()
-        displayLayer.flushAndRemoveImage()
+        broadcaster.reset()
         session.sendEnvelope(
             ConduitEnvelope(type: ConduitMessageType.cameraSwitchLens, payload: CameraSwitchLensPayload(lens: nextLens)),
             streamId: 0
@@ -61,8 +55,7 @@ public final class CameraSyncManager: ObservableObject {
     public func stopCamera() {
         isStreaming = false
         statusMessage = "Camera stopped"
-        decoder.reset()
-        displayLayer.flushAndRemoveImage()
+        broadcaster.reset()
         linkManager?.activeTransportSession?.sendEnvelope(
             ConduitEnvelope(type: ConduitMessageType.cameraStop, payload: EmptyPayload()),
             streamId: 0
@@ -79,19 +72,15 @@ public final class CameraSyncManager: ObservableObject {
     }
 
     public func handleVideoFrame(_ packet: VideoFramePacket) {
-        decoder.processPacket(
+        broadcaster.enqueuePacket(
             packet,
             onFormatChanged: { [weak self] newSize in
                 self?.videoSize = newSize
             },
-            onSampleBuffer: { [weak self] sbuf in
+            onFrameDecoded: { [weak self] in
                 guard let self else { return }
                 self.framesDecoded += 1
                 self.isStreaming = true
-                if self.displayLayer.status == .failed {
-                    self.displayLayer.flush()
-                }
-                self.displayLayer.enqueue(sbuf)
             }
         )
     }

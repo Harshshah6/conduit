@@ -1,10 +1,12 @@
 <div align="center">
 
+<img src="docs/assets/conduit-banner.png" alt="Conduit — Android to macOS Local-First Bridge" width="100%" />
+
 # Conduit
 
 **Connect your Android phone seamlessly to your Mac — no accounts, no cloud, no cables required.**
 
-Transfer files, copy and paste text or images across devices, read Android notifications and reply from your Mac, browse your phone's photo gallery, and view SMS messages directly over your local Wi-Fi or USB.
+Transfer files, sync your clipboard, mirror notifications & inline replies, browse photos, view SMS, mirror your screen, control media/calls, and preview your Android camera directly over local Wi-Fi or USB.
 
 [![Download Latest Release](https://img.shields.io/badge/Download-Latest%20Release-0A84FF?style=for-the-badge)](https://github.com/Harshshah6/conduit/releases/latest)
 [![macOS](https://img.shields.io/badge/macOS-12%2B%20(Intel%20%26%20Apple%20Silicon)-000000?logo=apple)](https://github.com/Harshshah6/conduit/releases/latest)
@@ -21,6 +23,9 @@ Transfer files, copy and paste text or images across devices, read Android notif
 - **Universal Clipboard:** Copy text, links, or images on your Mac and paste on Android (and vice versa) with searchable clipboard history and pinned items.
 - **Android Notifications on Mac:** Get live phone notifications on your Mac desktop, dismiss alerts, filter out apps you don't want mirrored, and type quick inline replies.
 - **Photos & Videos Browser:** Browse your Android gallery with thumbnails, filter by photos or videos, preview full-size images, and drag pictures straight into Finder.
+- **Screen Mirroring & Remote Control:** Stream your Android screen smoothly to Mac and control it with mouse clicks, drags, scroll, and keyboard input over USB/ADB.
+- **Media, Calls & Camera Preview:** Control active Android music/video playback, answer or decline incoming calls, and preview your front/rear Android camera (with a clean **Pop Out Feed** window ready for OBS Virtual Camera).
+- **Quick Ring Launcher (`⌥Space`):** Open a floating quick-action HUD from anywhere on macOS to jump to Files, Photos, Clipboard, Alerts, or Screen Mirroring in one keystroke.
 - **SMS Conversations:** Read SMS threads and send replies right from your Mac *(requires the Direct Android APK build and SMS permission)*.
 - **Private & Local-First:** Devices pair using an expiring QR code and verify a matching 6-digit security code. Everything stays on your local Wi-Fi network or USB cable—encrypted end-to-end, with zero cloud servers or sign-ins.
 
@@ -38,10 +43,10 @@ Transfer files, copy and paste text or images across devices, read Android notif
 
 ### 2. Install Conduit on Your Android Phone
 
-Download one of the ready-to-install APKs from the [Latest Release](https://github.com/Harshshah6/conduit/releases/latest):
+Download one of the signed, ready-to-install APKs from the [Latest Release](https://github.com/Harshshah6/conduit/releases/latest):
 
-- **`Conduit-Android-play-debug.apk`** — Standard build (Files, Clipboard, Notifications + inline replies, Photos).
-- **`Conduit-Android-direct-debug.apk`** — Full-featured direct build (adds full **SMS inbox reading & sending** support).
+- **`Conduit-Android-play-release.apk`** — Standard build (Files, Clipboard, Notifications + inline replies, Photos, Screen Mirroring, Media/Calls, Camera).
+- **`Conduit-Android-direct-release.apk`** — Full-featured direct build (also adds full **Internal Storage `/storage/emulated/0`** browsing and **SMS inbox & sending** support).
 
 Open the `.apk` file on your Android phone and allow **Install unknown apps** when prompted.
 

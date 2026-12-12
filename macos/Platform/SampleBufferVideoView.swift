@@ -1,29 +1,30 @@
 import AppKit
 import AVFoundation
+import ConduitCore
 import SwiftUI
 
-/// Hosts an `AVSampleBufferDisplayLayer` inside SwiftUI and optionally forwards
-/// aspect-corrected normalized pointer & scroll events for remote Android ADB control.
+/// Hosts a dedicated per-view `AVSampleBufferDisplayLayer` registered with a shared
+/// `VideoDisplayBroadcaster`, supporting simultaneous inline & pop-out windows plus pointer input.
 public struct SampleBufferVideoView: NSViewRepresentable {
-    public let displayLayer: AVSampleBufferDisplayLayer
+    public let broadcaster: VideoDisplayBroadcaster
     public let videoSize: CGSize
     public var onTapNormalized: ((CGFloat, CGFloat) -> Void)?
     public var onSwipeNormalized: ((CGFloat, CGFloat, CGFloat, CGFloat) -> Void)?
 
     public init(
-        displayLayer: AVSampleBufferDisplayLayer,
+        broadcaster: VideoDisplayBroadcaster,
         videoSize: CGSize,
         onTapNormalized: ((CGFloat, CGFloat) -> Void)? = nil,
         onSwipeNormalized: ((CGFloat, CGFloat, CGFloat, CGFloat) -> Void)? = nil
     ) {
-        self.displayLayer = displayLayer
+        self.broadcaster = broadcaster
         self.videoSize = videoSize
         self.onTapNormalized = onTapNormalized
         self.onSwipeNormalized = onSwipeNormalized
     }
 
     public func makeNSView(context: Context) -> VideoContainerNSView {
-        let view = VideoContainerNSView(displayLayer: displayLayer)
+        let view = VideoContainerNSView(broadcaster: broadcaster)
         view.videoSize = videoSize
         view.onTapNormalized = onTapNormalized
         view.onSwipeNormalized = onSwipeNormalized
@@ -31,27 +32,35 @@ public struct SampleBufferVideoView: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: VideoContainerNSView, context: Context) {
-        nsView.attachDisplayLayerIfNeeded(displayLayer)
+        nsView.updateBroadcaster(broadcaster)
         nsView.videoSize = videoSize
         nsView.onTapNormalized = onTapNormalized
         nsView.onSwipeNormalized = onSwipeNormalized
     }
+
+    public static func dismantleNSView(_ nsView: VideoContainerNSView, coordinator: ()) {
+        nsView.detachFromBroadcaster()
+    }
 }
 
 public final class VideoContainerNSView: NSView {
-    private weak var hostedDisplayLayer: AVSampleBufferDisplayLayer?
+    private let ownDisplayLayer = AVSampleBufferDisplayLayer()
+    private weak var broadcaster: VideoDisplayBroadcaster?
     var videoSize: CGSize = CGSize(width: 720, height: 1280)
     var onTapNormalized: ((CGFloat, CGFloat) -> Void)?
     var onSwipeNormalized: ((CGFloat, CGFloat, CGFloat, CGFloat) -> Void)?
 
     private var dragStartPoint: NSPoint?
 
-    init(displayLayer: AVSampleBufferDisplayLayer) {
-        self.hostedDisplayLayer = displayLayer
+    init(broadcaster: VideoDisplayBroadcaster) {
+        self.broadcaster = broadcaster
         super.init(frame: .zero)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
-        attachDisplayLayerIfNeeded(displayLayer)
+        ownDisplayLayer.videoGravity = .resizeAspect
+        layer?.addSublayer(ownDisplayLayer)
+        broadcaster.registerLayer(ownDisplayLayer)
+        layoutDisplayLayer()
     }
 
     @available(*, unavailable)
@@ -59,16 +68,18 @@ public final class VideoContainerNSView: NSView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func attachDisplayLayerIfNeeded(_ targetLayer: AVSampleBufferDisplayLayer) {
-        if hostedDisplayLayer !== targetLayer {
-            hostedDisplayLayer?.removeFromSuperlayer()
-            hostedDisplayLayer = targetLayer
-        }
-        if targetLayer.superlayer !== self.layer {
-            targetLayer.removeFromSuperlayer()
-            self.layer?.addSublayer(targetLayer)
+    func updateBroadcaster(_ next: VideoDisplayBroadcaster) {
+        if broadcaster !== next {
+            broadcaster?.unregisterLayer(ownDisplayLayer)
+            broadcaster = next
+            next.registerLayer(ownDisplayLayer)
         }
         layoutDisplayLayer()
+    }
+
+    func detachFromBroadcaster() {
+        broadcaster?.unregisterLayer(ownDisplayLayer)
+        broadcaster = nil
     }
 
     public override func layout() {
@@ -77,10 +88,9 @@ public final class VideoContainerNSView: NSView {
     }
 
     private func layoutDisplayLayer() {
-        guard let target = hostedDisplayLayer else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        target.frame = bounds
+        ownDisplayLayer.frame = bounds
         CATransaction.commit()
     }
 
@@ -101,7 +111,6 @@ public final class VideoContainerNSView: NSView {
         }
         guard contentRect.width > 0, contentRect.height > 0 else { return nil }
         let nx = (local.x - contentRect.minX) / contentRect.width
-        // NSView origin is bottom-left; Android display origin is top-left
         let ny = 1.0 - ((local.y - contentRect.minY) / contentRect.height)
         guard nx >= 0, nx <= 1, ny >= 0, ny <= 1 else { return nil }
         return (nx, ny)

@@ -174,3 +174,86 @@ public final class H264SampleBufferDecoder: @unchecked Sendable {
         return replaceStatus == noErr ? buf : nil
     }
 }
+
+/// Broadcasts decoded `CMSampleBuffer`s to one or more `AVSampleBufferDisplayLayer` instances
+/// so inline views and Pop-Out windows never steal each other's layer or turn black.
+@MainActor
+public final class VideoDisplayBroadcaster {
+    private let decoder = H264SampleBufferDecoder()
+    private let layers = NSHashTable<AVSampleBufferDisplayLayer>.weakObjects()
+    private var latestConfigPacket: VideoFramePacket?
+    private var latestKeyframePacket: VideoFramePacket?
+
+    public init() {}
+
+    public func registerLayer(_ layer: AVSampleBufferDisplayLayer) {
+        layer.videoGravity = .resizeAspect
+        if !layers.contains(layer) {
+            layers.add(layer)
+        }
+        replayLatestFrame(into: layer)
+    }
+
+    public func unregisterLayer(_ layer: AVSampleBufferDisplayLayer) {
+        layers.remove(layer)
+        layer.flushAndRemoveImage()
+    }
+
+    public func reset() {
+        latestConfigPacket = nil
+        latestKeyframePacket = nil
+        decoder.reset()
+        for layer in layers.allObjects {
+            layer.flushAndRemoveImage()
+        }
+    }
+
+    public func enqueuePacket(
+        _ packet: VideoFramePacket,
+        onFormatChanged: ((CGSize) -> Void)? = nil,
+        onFrameDecoded: (() -> Void)? = nil
+    ) {
+        let nals = H264SampleBufferDecoder.splitAnnexBNALUnits(packet.annexBData)
+        let hasConfigNal = (packet.flags & VideoFramePacket.flagConfig) != 0 ||
+            nals.contains { (($0.first ?? 0) & 0x1F) == 7 || (($0.first ?? 0) & 0x1F) == 8 }
+        let hasKeyframeNal = (packet.flags & VideoFramePacket.flagKeyframe) != 0 ||
+            nals.contains { (($0.first ?? 0) & 0x1F) == 5 }
+
+        if hasConfigNal {
+            latestConfigPacket = packet
+        }
+        if hasKeyframeNal {
+            latestKeyframePacket = packet
+        }
+
+        decoder.processPacket(
+            packet,
+            onFormatChanged: onFormatChanged,
+            onSampleBuffer: { [weak self] sbuf in
+                guard let self else { return }
+                onFrameDecoded?()
+                for layer in self.layers.allObjects {
+                    if layer.status == .failed {
+                        layer.flush()
+                    }
+                    layer.enqueue(sbuf)
+                }
+            }
+        )
+    }
+
+    private func replayLatestFrame(into layer: AVSampleBufferDisplayLayer) {
+        guard latestConfigPacket != nil || latestKeyframePacket != nil else { return }
+        let tempDecoder = H264SampleBufferDecoder()
+        if let cfg = latestConfigPacket {
+            tempDecoder.processPacket(cfg) { sbuf in
+                layer.enqueue(sbuf)
+            }
+        }
+        if let key = latestKeyframePacket, key != latestConfigPacket {
+            tempDecoder.processPacket(key) { sbuf in
+                layer.enqueue(sbuf)
+            }
+        }
+    }
+}

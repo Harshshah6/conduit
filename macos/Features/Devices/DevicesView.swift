@@ -79,8 +79,47 @@ public struct DevicesView: View {
                                 Text("Android \(device.osVersion) • ID: \(device.deviceId.prefix(12))…")
                                     .font(.caption)
                                     .foregroundColor(.secondary)
+                                if let last = device.lastConnectedAt {
+                                    Text("Last connected: \(last.formatted(date: .abbreviated, time: .shortened))")
+                                        .font(.caption2)
+                                        .foregroundColor(.secondary)
+                                }
                             }
                             Spacer()
+
+                            Picker(
+                                "Transport",
+                                selection: Binding(
+                                    get: { device.preferredTransport },
+                                    set: { linkManager.setPreferredTransport($0, for: device) }
+                                )
+                            ) {
+                                Text("Auto").tag("auto")
+                                Text("Wi-Fi").tag("wifi")
+                                Text("USB").tag("usb")
+                            }
+                            .frame(width: 90)
+
+                            Toggle(
+                                "Auto",
+                                isOn: Binding(
+                                    get: { device.autoConnect },
+                                    set: { linkManager.setAutoConnect($0, for: device) }
+                                )
+                            )
+                            .toggleStyle(.checkbox)
+                            .help("Automatically reconnect when this device appears nearby or on USB")
+
+                            if linkManager.activeDevice?.deviceId == device.deviceId {
+                                Button("Disconnect") {
+                                    linkManager.disconnectActiveDevice()
+                                }
+                            } else {
+                                Button("Connect") {
+                                    linkManager.connectPreferred(to: device)
+                                }
+                            }
+
                             Button("Rename") {
                                 renameInput = device.displayName
                                 renamingDevice = device

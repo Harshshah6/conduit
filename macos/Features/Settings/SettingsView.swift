@@ -3,6 +3,8 @@ import SwiftUI
 
 public struct SettingsView: View {
     @ObservedObject var linkManager: ConduitLinkManager
+    @State private var quickRingEnabled: Bool = QuickRingController.shared.isEnabled
+    @State private var quickRingPreset: QuickRingHotkeyPreset = QuickRingController.shared.preset
 
     public init(linkManager: ConduitLinkManager) {
         self.linkManager = linkManager
@@ -10,6 +12,34 @@ public struct SettingsView: View {
 
     public var body: some View {
         Form {
+            Section("Connection & Launcher") {
+                Toggle("Automatically reconnect to trusted devices", isOn: $linkManager.autoReconnectEnabled)
+
+                Toggle("Enable floating Conduit Quick Ring", isOn: $quickRingEnabled)
+                    .onChange(of: quickRingEnabled) { enabled in
+                        QuickRingController.shared.isEnabled = enabled
+                    }
+
+                HStack {
+                    Picker("Quick Ring Shortcut", selection: $quickRingPreset) {
+                        ForEach(QuickRingHotkeyPreset.allCases) { preset in
+                            Text(preset.label).tag(preset)
+                        }
+                    }
+                    .frame(width: 240)
+                    .disabled(!quickRingEnabled)
+                    .onChange(of: quickRingPreset) { next in
+                        QuickRingController.shared.preset = next
+                    }
+
+                    Spacer()
+
+                    Button("Open Quick Ring") {
+                        QuickRingController.shared.show()
+                    }
+                }
+            }
+
             Section("Local Mac Identity") {
                 LabeledContentCompat("Device Name", value: linkManager.localDeviceName)
                 LabeledContentCompat("Fingerprint", value: linkManager.localIdentity?.deviceId ?? "Initializing…")
@@ -28,7 +58,7 @@ public struct SettingsView: View {
             }
 
             Section("Privacy") {
-                Text("All communication uses direct local Wi-Fi or USB with mutually authenticated TLS 1.3. No user accounts, cloud relays, or analytics are used.")
+                Text("All communication uses direct local Wi-Fi or USB with mutually authenticated TLS 1.3. No user accounts, cloud relays, or analytics are used. Private clipboard and notification contents are never written to activity logs.")
                     .font(.caption)
                     .foregroundColor(.secondary)
             }
@@ -57,51 +87,5 @@ private struct LabeledContentCompat: View {
             Spacer()
         }
         .padding(.vertical, 2)
-    }
-}
-
-public struct FeatureModuleStatusView: View {
-    let section: SidebarSection
-    @ObservedObject var linkManager: ConduitLinkManager
-
-    public init(section: SidebarSection, linkManager: ConduitLinkManager) {
-        self.section = section
-        self.linkManager = linkManager
-    }
-
-    public var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: section.systemImage)
-                .font(.system(size: 40))
-                .foregroundColor(.secondary)
-
-            Text(section.rawValue)
-                .font(.title3.weight(.semibold))
-
-            if linkManager.activeDevice == nil {
-                Text("Connect an Android device to use \(section.rawValue).")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-            } else {
-                Text("\(section.rawValue) module is scheduled for \(phaseLabel(for: section)) in the development roadmap.")
-                    .font(.subheadline)
-                    .foregroundColor(.secondary)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(32)
-    }
-
-    private func phaseLabel(for section: SidebarSection) -> String {
-        switch section {
-        case .files, .clipboard, .activity:
-            return "Phase 2"
-        case .photos, .notifications, .messages:
-            return "Phase 3"
-        case .mirroring, .calls, .media, .camera:
-            return "Phase 4"
-        default:
-            return "Phase 1"
-        }
     }
 }

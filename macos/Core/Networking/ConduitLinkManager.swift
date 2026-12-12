@@ -33,6 +33,35 @@ public struct ActiveDeviceContext: Equatable, Sendable {
     public var rttMs: Int?
 }
 
+public enum ActivityEventCategory: String, Sendable {
+    case connection = "Connection"
+    case pairing = "Pairing"
+    case transfer = "Transfer"
+    case error = "Error"
+}
+
+public struct ActivityLogItem: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let timestamp: Date
+    public let category: ActivityEventCategory
+    public let title: String
+    public let detail: String
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        category: ActivityEventCategory,
+        title: String,
+        detail: String
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.category = category
+        self.title = title
+        self.detail = detail
+    }
+}
+
 /// Central coordinator for identity, QR pairing, Bonjour discovery, USB/ADB detection, and mTLS sessions.
 @MainActor
 public final class ConduitLinkManager: ObservableObject {
@@ -47,6 +76,15 @@ public final class ConduitLinkManager: ObservableObject {
     @Published public private(set) var pairingExpiresAt: Date?
     @Published public private(set) var pendingPairing: PendingPairingConfirmation?
     @Published public private(set) var lastError: String?
+    @Published public private(set) var activityLog: [ActivityLogItem] = []
+    @Published public var autoReconnectEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(autoReconnectEnabled, forKey: "conduit.autoReconnectEnabled")
+            if autoReconnectEnabled {
+                attemptAutoReconnectIfNeeded()
+            }
+        }
+    }
 
     // Phase 2: Remote Storage Browser
     @Published public private(set) var currentRemotePath: String = ""
@@ -81,6 +119,8 @@ public final class ConduitLinkManager: ObservableObject {
     private var activeADBForward: (serial: String, port: UInt16)?
     private var activeADBReversePorts: [(serial: String, port: UInt16)] = []
     private var remoteBrowseTimeoutTask: Task<Void, Never>?
+    private var lastAutoReconnectAttemptAt: Date = .distantPast
+    private var suppressAutoReconnectUntil: Date = .distantPast
 
     public init(
         identityStore: KeychainDeviceIdentityStore = KeychainDeviceIdentityStore(),
@@ -90,6 +130,11 @@ public final class ConduitLinkManager: ObservableObject {
         self.trustedStore = trustedStore
         self.localDeviceName = Host.current().localizedName ?? "Mac"
         self.trustedDevices = trustedStore.allDevices()
+        if UserDefaults.standard.object(forKey: "conduit.autoReconnectEnabled") == nil {
+            self.autoReconnectEnabled = true
+        } else {
+            self.autoReconnectEnabled = UserDefaults.standard.bool(forKey: "conduit.autoReconnectEnabled")
+        }
         self.fileTransferManager.attach(to: self)
         self.clipboardManager.attach(to: self)
         self.notificationManager.attach(to: self)
@@ -280,6 +325,47 @@ public final class ConduitLinkManager: ObservableObject {
         trustedDevices = trustedStore.allDevices()
     }
 
+    public func setAutoConnect(_ enabled: Bool, for device: TrustedDevice) {
+        var updated = device
+        updated.autoConnect = enabled
+        trustedStore.save(updated)
+        trustedDevices = trustedStore.allDevices()
+    }
+
+    public func setPreferredTransport(_ transport: String, for device: TrustedDevice) {
+        var updated = device
+        updated.preferredTransport = transport
+        trustedStore.save(updated)
+        trustedDevices = trustedStore.allDevices()
+    }
+
+    public func connectPreferred(to device: TrustedDevice) {
+        suppressAutoReconnectUntil = .distantPast
+        if device.preferredTransport != "wifi",
+           let adb = adbDevices.first(where: { $0.state == .device }) {
+            connectViaADB(device: adb)
+            return
+        }
+        if let peer = matchingBonjourPeer(for: device) {
+            connect(to: peer)
+            return
+        }
+        if let adb = adbDevices.first(where: { $0.state == .device }) {
+            connectViaADB(device: adb)
+        }
+    }
+
+    public func clearActivityLog() {
+        activityLog.removeAll()
+    }
+
+    public func recordActivity(category: ActivityEventCategory, title: String, detail: String) {
+        activityLog.insert(ActivityLogItem(category: category, title: title, detail: detail), at: 0)
+        if activityLog.count > 150 {
+            activityLog = Array(activityLog.prefix(150))
+        }
+    }
+
     public func connect(to peer: DiscoveredBonjourPeer) {
         guard let identity = localIdentity else { return }
         let localSecIdentity = identityStore.resolveSecIdentity(for: identity)
@@ -345,6 +431,10 @@ public final class ConduitLinkManager: ObservableObject {
     }
 
     public func disconnectActiveDevice() {
+        suppressAutoReconnectUntil = Date().addingTimeInterval(30)
+        if let active = activeDevice {
+            recordActivity(category: .connection, title: "Disconnected \(active.deviceName)", detail: "User initiated disconnect")
+        }
         clearActiveSessionManagers()
         activeSession?.close()
         activeSession = nil
@@ -387,6 +477,41 @@ public final class ConduitLinkManager: ObservableObject {
     public func refreshUSBDevices() {
         let devices = adbBridge.listDevices()
         self.adbDevices = devices
+        attemptAutoReconnectIfNeeded()
+    }
+
+    private func matchingBonjourPeer(for device: TrustedDevice) -> DiscoveredBonjourPeer? {
+        bonjourPeers.first { peer in
+            guard let fp = peer.shortFingerprint?.lowercased(), !fp.isEmpty else { return false }
+            return device.deviceId.lowercased().hasPrefix(fp)
+        }
+    }
+
+    private func attemptAutoReconnectIfNeeded() {
+        guard autoReconnectEnabled,
+              connectionStatus == .disconnected,
+              activeSession == nil,
+              Date() >= suppressAutoReconnectUntil,
+              Date().timeIntervalSince(lastAutoReconnectAttemptAt) >= 12.0 else {
+            return
+        }
+
+        for device in trustedDevices where device.autoConnect {
+            if device.preferredTransport != "wifi",
+               let adb = adbDevices.first(where: { $0.state == .device }) {
+                lastAutoReconnectAttemptAt = Date()
+                recordActivity(category: .connection, title: "Auto-connecting via USB", detail: device.displayName)
+                connectViaADB(device: adb)
+                return
+            }
+            if device.preferredTransport != "usb",
+               let peer = matchingBonjourPeer(for: device) {
+                lastAutoReconnectAttemptAt = Date()
+                recordActivity(category: .connection, title: "Auto-connecting via Wi-Fi", detail: device.displayName)
+                connect(to: peer)
+                return
+            }
+        }
     }
 
     // MARK: - Private Networking Handlers
@@ -429,7 +554,9 @@ public final class ConduitLinkManager: ObservableObject {
     private func startDiscovery() {
         discoveryService.onPeersUpdated = { [weak self] peers in
             Task { @MainActor [weak self] in
-                self?.bonjourPeers = peers
+                guard let self else { return }
+                self.bonjourPeers = peers
+                self.attemptAutoReconnectIfNeeded()
             }
         }
         discoveryService.start()
@@ -500,7 +627,11 @@ public final class ConduitLinkManager: ObservableObject {
                     self.clearActiveSessionManagers()
                     self.connectionStatus = .error(message)
                     self.activeDevice = nil
+                    self.recordActivity(category: .error, title: "Session error", detail: message)
                 case .closed:
+                    if let prev = self.activeDevice {
+                        self.recordActivity(category: .connection, title: "Session closed", detail: prev.deviceName)
+                    }
                     self.clearActiveSessionManagers()
                     if case .connected = self.connectionStatus {
                         self.connectionStatus = .disconnected
@@ -588,6 +719,11 @@ public final class ConduitLinkManager: ObservableObject {
             self.trustedDevices = trustedStore.allDevices()
             clipboardManager.setSessionActive(true)
             browseRemoteDirectory(path: "")
+            recordActivity(
+                category: .connection,
+                title: "Connected to \(p.deviceName)",
+                detail: session.transport == .wifi ? "Wi-Fi mTLS 1.3" : "USB ADB Bridge"
+            )
 
             if let identity = localIdentity {
                 let ack = SessionHelloAckPayload(
@@ -626,6 +762,11 @@ public final class ConduitLinkManager: ObservableObject {
             self.trustedDevices = trustedStore.allDevices()
             clipboardManager.setSessionActive(true)
             browseRemoteDirectory(path: "")
+            recordActivity(
+                category: .connection,
+                title: "Connected to \(p.deviceName)",
+                detail: session.transport == .wifi ? "Wi-Fi mTLS 1.3" : "USB ADB Bridge"
+            )
 
         case ConduitMessageType.deviceStatus:
             guard let env = try? ConduitCodec.decodeEnvelope(DeviceStatusPayload.self, from: frame.payload),

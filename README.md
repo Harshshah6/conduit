@@ -83,7 +83,7 @@ Open the **Settings** tab (and **Alerts** tab) inside the Android app to enable 
 - [x] **Phase 2 — Two-Way File Transfers, Finder Drag-and-Drop & Universal Clipboard**
 - [x] **Phase 3 — Notification Mirroring, Photo Gallery & SMS Integration**
 - [x] **Phase 4 — Screen Mirroring, Remote Mouse/Keyboard Control, Media & Call Controls, Camera Preview**
-- [ ] **Phase 5 — Floating Quick Ring Launcher, Menu Bar Controls & Performance Polish**
+- [x] **Phase 5 — Floating Quick Ring Launcher, Menu Bar Controls & Performance Polish**
 - [ ] **Phase 6 — Signed & Notarized Release Builds & Auto-Updates**
 
 ---

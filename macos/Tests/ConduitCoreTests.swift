@@ -352,4 +352,35 @@ final class ConduitCoreTests: XCTestCase {
         callMgr.handleSessionEnded()
         XCTAssertEqual(callMgr.callState.state, .idle)
     }
+
+    @MainActor
+    func testPhase5ActivityLogAndAutoConnectSettings() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("conduit-phase5-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = TrustedDeviceStore(storageURL: dir.appendingPathComponent("trusted.json"))
+        let mgr = ConduitLinkManager(trustedStore: store)
+        mgr.recordActivity(category: .connection, title: "Connected Test", detail: "Wi-Fi mTLS 1.3")
+        XCTAssertEqual(mgr.activityLog.first?.title, "Connected Test")
+
+        let device = TrustedDevice(
+            deviceId: "abc123456789",
+            displayName: "Test Phone",
+            platform: "android",
+            osVersion: "15",
+            certificateDerBase64: "AAAA",
+            preferredTransport: "auto",
+            autoConnect: true
+        )
+        store.save(device)
+        mgr.setAutoConnect(false, for: device)
+        mgr.setPreferredTransport("usb", for: store.allDevices().first!)
+        let reloaded = store.allDevices().first
+        XCTAssertEqual(reloaded?.autoConnect, false)
+        XCTAssertEqual(reloaded?.preferredTransport, "usb")
+
+        mgr.clearActivityLog()
+        XCTAssertTrue(mgr.activityLog.isEmpty)
+    }
 }

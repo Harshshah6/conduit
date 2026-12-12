@@ -84,6 +84,38 @@ public struct MainWindowView: View {
         }) {
             QRPairingSheet(linkManager: linkManager, isPresented: $showPairingSheet)
         }
+        .onReceive(NotificationCenter.default.publisher(for: .conduitNavigateToSection)) { note in
+            if let raw = note.userInfo?["section"] as? String,
+               let target = SidebarSection(rawValue: raw) {
+                selection = target
+            }
+            if (note.userInfo?["sendFiles"] as? Bool) == true,
+               linkManager.activeDevice != nil {
+                let panel = NSOpenPanel()
+                panel.canChooseFiles = true
+                panel.canChooseDirectories = true
+                panel.allowsMultipleSelection = true
+                panel.prompt = "Send to Android"
+                if panel.runModal() == .OK {
+                    linkManager.fileTransferManager.enqueueUpload(urls: panel.urls, remoteDirectory: "")
+                }
+            }
+        }
+        .background(
+            Group {
+                Button("") { selection = .dashboard }.keyboardShortcut("1", modifiers: .command)
+                Button("") { selection = .devices }.keyboardShortcut("2", modifiers: .command)
+                Button("") { selection = .files }.keyboardShortcut("3", modifiers: .command)
+                Button("") { selection = .photos }.keyboardShortcut("4", modifiers: .command)
+                Button("") { selection = .notifications }.keyboardShortcut("5", modifiers: .command)
+                Button("") { selection = .messages }.keyboardShortcut("6", modifiers: .command)
+                Button("") { selection = .clipboard }.keyboardShortcut("7", modifiers: .command)
+                Button("") { selection = .mirroring }.keyboardShortcut("8", modifiers: .command)
+                Button("") { selection = .settings }.keyboardShortcut("9", modifiers: .command)
+            }
+            .frame(width: 0, height: 0)
+            .opacity(0)
+        )
     }
 
     @ViewBuilder
@@ -173,10 +205,10 @@ public struct MainWindowView: View {
             MediaView(linkManager: linkManager)
         case .camera:
             CameraView(linkManager: linkManager)
+        case .activity:
+            ActivityView(linkManager: linkManager)
         case .settings:
             SettingsView(linkManager: linkManager)
-        default:
-            FeatureModuleStatusView(section: selection, linkManager: linkManager)
         }
     }
 }

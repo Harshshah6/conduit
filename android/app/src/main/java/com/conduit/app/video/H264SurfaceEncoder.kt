@@ -4,6 +4,7 @@ import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.os.Build
+import android.util.Log
 import android.view.Surface
 import com.conduit.core.protocol.ConduitFrame
 import com.conduit.core.protocol.ConduitFrameType
@@ -19,8 +20,8 @@ class H264SurfaceEncoder(
     private val onFrame: (ConduitFrame) -> Unit,
     private val onError: (String) -> Unit = {}
 ) {
-    val width: Int = (requestedWidth.coerceIn(320, 1920) / 2) * 2
-    val height: Int = (requestedHeight.coerceIn(240, 1920) / 2) * 2
+    val width: Int = (((requestedWidth.coerceIn(320, 1920) + 8) / 16) * 16).coerceIn(320, 1920)
+    val height: Int = (((requestedHeight.coerceIn(240, 1920) + 8) / 16) * 16).coerceIn(240, 1920)
 
     private var codec: MediaCodec? = null
     private var surface: Surface? = null
@@ -33,7 +34,8 @@ class H264SurfaceEncoder(
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
             setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps.coerceIn(500_000, 12_000_000))
             setInteger(MediaFormat.KEY_FRAME_RATE, fps.coerceIn(10, 60))
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 2)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 200_000L)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
                 setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
             }
@@ -43,6 +45,7 @@ class H264SurfaceEncoder(
         enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
         val inputSurface = enc.createInputSurface()
         enc.start()
+        Log.i("ConduitH264", "Started encoder stream=$streamId ${width}x$height @ ${fps}fps")
 
         this.codec = enc
         this.surface = inputSurface

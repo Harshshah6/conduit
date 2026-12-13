@@ -118,6 +118,7 @@ public enum ConduitMessageType {
     public static let cameraStartReq = "camera.start_req"
     public static let cameraStartResp = "camera.start_resp"
     public static let cameraSwitchLens = "camera.switch_lens"
+    public static let cameraControl = "camera.control"
     public static let cameraStop = "camera.stop"
 }
 
@@ -1120,6 +1121,13 @@ public struct CameraStartRespPayload: Codable, Equatable, Sendable {
     public let streamId: UInt32
     public let width: Int
     public let height: Int
+    public let hasTorch: Bool
+    public let torchEnabled: Bool
+    public let maxZoom: Double
+    public let zoomRatio: Double
+    public let minExposure: Int
+    public let maxExposure: Int
+    public let exposureCompensation: Int
     public let message: String?
 
     public init(
@@ -1128,6 +1136,13 @@ public struct CameraStartRespPayload: Codable, Equatable, Sendable {
         streamId: UInt32 = 3,
         width: Int = 0,
         height: Int = 0,
+        hasTorch: Bool = false,
+        torchEnabled: Bool = false,
+        maxZoom: Double = 1.0,
+        zoomRatio: Double = 1.0,
+        minExposure: Int = 0,
+        maxExposure: Int = 0,
+        exposureCompensation: Int = 0,
         message: String? = nil
     ) {
         self.started = started
@@ -1135,7 +1150,33 @@ public struct CameraStartRespPayload: Codable, Equatable, Sendable {
         self.streamId = streamId
         self.width = width
         self.height = height
+        self.hasTorch = hasTorch
+        self.torchEnabled = torchEnabled
+        self.maxZoom = maxZoom
+        self.zoomRatio = zoomRatio
+        self.minExposure = minExposure
+        self.maxExposure = maxExposure
+        self.exposureCompensation = exposureCompensation
         self.message = message
+    }
+}
+
+public struct CameraControlPayload: Codable, Equatable, Sendable {
+    public let torchEnabled: Bool?
+    public let zoomRatio: Double?
+    public let exposureCompensation: Int?
+    public let triggerAutoFocus: Bool?
+
+    public init(
+        torchEnabled: Bool? = nil,
+        zoomRatio: Double? = nil,
+        exposureCompensation: Int? = nil,
+        triggerAutoFocus: Bool? = nil
+    ) {
+        self.torchEnabled = torchEnabled
+        self.zoomRatio = zoomRatio
+        self.exposureCompensation = exposureCompensation
+        self.triggerAutoFocus = triggerAutoFocus
     }
 }
 

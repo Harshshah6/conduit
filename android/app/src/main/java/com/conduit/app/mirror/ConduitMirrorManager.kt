@@ -4,6 +4,7 @@ import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -18,10 +19,12 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.util.DisplayMetrics
+import android.util.Log
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.app.NotificationCompat
+import com.conduit.app.ConduitApplication
 import com.conduit.app.video.H264SurfaceEncoder
 import com.conduit.core.protocol.ConduitFrame
 import com.conduit.core.protocol.MirrorStartReqPayload
@@ -31,6 +34,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 object ScreenMirrorController {
+    private const val CONSENT_CHANNEL_ID = "conduit_mirror_prompt_channel"
+    private const val CONSENT_NOTIF_ID = 1005
     private val _isMirroring = MutableStateFlow(false)
     val isMirroring: StateFlow<Boolean> = _isMirroring.asStateFlow()
 
@@ -48,6 +53,22 @@ object ScreenMirrorController {
         if (ConduitMediaProjectionService.isRunning) {
             stopMirroring(context)
         }
+        val intent = Intent(context, ScreenCaptureConsentActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && !ConduitApplication.isAppInForeground) {
+            Log.i("ConduitMirror", "App backgrounded; posting consent notification for MediaProjection")
+            postMirrorPromptNotification(context, intent)
+            startResponseSink?.invoke(
+                MirrorStartRespPayload(
+                    started = false,
+                    awaitingConsent = true,
+                    streamId = 2u,
+                    message = "Tap the Conduit notification on Android to approve screen capture…"
+                )
+            )
+            return
+        }
         startResponseSink?.invoke(
             MirrorStartRespPayload(
                 started = false,
@@ -56,23 +77,46 @@ object ScreenMirrorController {
                 message = "Approve screen capture prompt on Android…"
             )
         )
-        val intent = Intent(context, ScreenCaptureConsentActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
         runCatching {
             context.startActivity(intent)
         }.onFailure { err ->
+            postMirrorPromptNotification(context, intent)
             startResponseSink?.invoke(
                 MirrorStartRespPayload(
                     started = false,
-                    awaitingConsent = false,
-                    message = "Open Conduit on Android to approve screen capture: ${err.message}"
+                    awaitingConsent = true,
+                    message = "Tap the Conduit notification on Android to approve screen capture: ${err.message}"
                 )
             )
         }
     }
 
+    private fun postMirrorPromptNotification(context: Context, launchIntent: Intent) {
+        val mgr = context.getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && mgr.getNotificationChannel(CONSENT_CHANNEL_ID) == null) {
+            mgr.createNotificationChannel(
+                NotificationChannel(CONSENT_CHANNEL_ID, "Screen Mirror Approval", NotificationManager.IMPORTANCE_HIGH)
+            )
+        }
+        val pi = PendingIntent.getActivity(
+            context,
+            46,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val notif = NotificationCompat.Builder(context, CONSENT_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.presence_video_online)
+            .setContentTitle("Mac Requested Screen Mirroring")
+            .setContentText("Tap to approve Android screen capture")
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setAutoCancel(true)
+            .setContentIntent(pi)
+            .build()
+        mgr.notify(CONSENT_NOTIF_ID, notif)
+    }
+
     fun onConsentResult(context: Context, resultCode: Int, data: Intent?) {
+        runCatching { context.getSystemService(NotificationManager::class.java).cancel(CONSENT_NOTIF_ID) }
         if (resultCode != Activity.RESULT_OK || data == null) {
             startResponseSink?.invoke(
                 MirrorStartRespPayload(

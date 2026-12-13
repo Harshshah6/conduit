@@ -1,26 +1,40 @@
+import AppKit
 import AVFoundation
 import CoreMedia
+import CoreVideo
 import Foundation
+import VideoToolbox
 
-/// Converts H.264 Annex-B byte streams (SPS/PPS + IDR/P slices) into AVCC `CMSampleBuffer`s
-/// for hardware-accelerated `VideoToolbox` / `AVSampleBufferDisplayLayer` rendering on Intel and Apple Silicon Macs.
+/// Decodes H.264 Annex-B byte streams (SPS/PPS + IDR/P slices) via macOS `VideoToolbox`
+/// hardware decoding into `CGImage`s for low-overhead rendering on Intel and Apple Silicon Macs.
 public final class H264SampleBufferDecoder: @unchecked Sendable {
     private var spsData: Data?
     private var ppsData: Data?
     private var formatDescription: CMVideoFormatDescription?
+    private var decompressionSession: VTDecompressionSession?
 
     public init() {}
+
+    deinit {
+        if let session = decompressionSession {
+            VTDecompressionSessionInvalidate(session)
+        }
+    }
 
     public func reset() {
         spsData = nil
         ppsData = nil
         formatDescription = nil
+        if let session = decompressionSession {
+            VTDecompressionSessionInvalidate(session)
+            decompressionSession = nil
+        }
     }
 
-    public func processPacket(
+    public func decodePacketToImage(
         _ packet: VideoFramePacket,
         onFormatChanged: ((CGSize) -> Void)? = nil,
-        onSampleBuffer: (CMSampleBuffer) -> Void
+        onDecodedImage: (CGImage) -> Void
     ) {
         let nalUnits = Self.splitAnnexBNALUnits(packet.annexBData)
         guard !nalUnits.isEmpty else { return }
@@ -49,6 +63,11 @@ public final class H264SampleBufferDecoder: @unchecked Sendable {
         if parametersUpdated, let sps = spsData, let pps = ppsData {
             if let newDesc = Self.makeFormatDescription(sps: sps, pps: pps) {
                 formatDescription = newDesc
+                if let oldSession = decompressionSession {
+                    VTDecompressionSessionInvalidate(oldSession)
+                    decompressionSession = nil
+                }
+                decompressionSession = Self.makeDecompressionSession(for: newDesc)
                 let dims = CMVideoFormatDescriptionGetDimensions(newDesc)
                 if dims.width > 0, dims.height > 0 {
                     onFormatChanged?(CGSize(width: Int(dims.width), height: Int(dims.height)))
@@ -56,7 +75,11 @@ public final class H264SampleBufferDecoder: @unchecked Sendable {
             }
         }
 
-        guard !vclNals.isEmpty, let desc = formatDescription else { return }
+        guard !vclNals.isEmpty,
+              let desc = formatDescription,
+              let session = decompressionSession else {
+            return
+        }
 
         var avccData = Data()
         for nal in vclNals {
@@ -86,15 +109,45 @@ public final class H264SampleBufferDecoder: @unchecked Sendable {
         )
 
         guard status == noErr, let sbuf = sampleBuffer else { return }
-        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf, createIfNecessary: true) {
-            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
-            CFDictionarySetValue(
-                dict,
-                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
-                Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
-            )
+
+        var flagsOut = VTDecodeInfoFlags()
+        var decodedCG: CGImage?
+        var callbackStatus: OSStatus = noErr
+        let decodeStatus = VTDecompressionSessionDecodeFrame(
+            session,
+            sampleBuffer: sbuf,
+            flags: [],
+            infoFlagsOut: &flagsOut
+        ) { cbStatus, _, imageBuffer, _, _ in
+            callbackStatus = cbStatus
+            guard cbStatus == noErr, let pixelBuffer = imageBuffer else { return }
+            var cg: CGImage?
+            VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cg)
+            decodedCG = cg
         }
-        onSampleBuffer(sbuf)
+
+        if decodeStatus == kVTInvalidSessionErr || callbackStatus == kVTInvalidSessionErr {
+            if let fresh = Self.makeDecompressionSession(for: desc) {
+                VTDecompressionSessionInvalidate(session)
+                decompressionSession = fresh
+                decodedCG = nil
+                VTDecompressionSessionDecodeFrame(
+                    fresh,
+                    sampleBuffer: sbuf,
+                    flags: [],
+                    infoFlagsOut: &flagsOut
+                ) { cbStatus, _, imageBuffer, _, _ in
+                    guard cbStatus == noErr, let pixelBuffer = imageBuffer else { return }
+                    var cg: CGImage?
+                    VTCreateCGImageFromCVPixelBuffer(pixelBuffer, options: nil, imageOut: &cg)
+                    decodedCG = cg
+                }
+            }
+        }
+
+        if let decodedCG {
+            onDecodedImage(decodedCG)
+        }
     }
 
     public static func splitAnnexBNALUnits(_ data: Data) -> [Data] {
@@ -148,6 +201,24 @@ public final class H264SampleBufferDecoder: @unchecked Sendable {
         }
     }
 
+    private static func makeDecompressionSession(for desc: CMVideoFormatDescription) -> VTDecompressionSession? {
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA
+        ]
+        var session: VTDecompressionSession?
+        let status = VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            formatDescription: desc,
+            decoderSpecification: nil,
+            imageBufferAttributes: attrs as CFDictionary,
+            outputCallback: nil,
+            decompressionSessionOut: &session
+        )
+        guard status == noErr, let created = session else { return nil }
+        VTSessionSetProperty(created, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        return created
+    }
+
     private static func makeBlockBuffer(from data: Data) -> CMBlockBuffer? {
         var blockBuffer: CMBlockBuffer?
         let status = CMBlockBufferCreateWithMemoryBlock(
@@ -175,37 +246,57 @@ public final class H264SampleBufferDecoder: @unchecked Sendable {
     }
 }
 
-/// Broadcasts decoded `CMSampleBuffer`s to one or more `AVSampleBufferDisplayLayer` instances
-/// so inline views and Pop-Out windows never steal each other's layer or turn black.
+/// Broadcasts hardware-decoded `CGImage` frames across any number of inline views and pop-out windows.
+/// Because each view simply sets `layer.contents = cgImage`, pop-out windows never steal frames or turn black.
 @MainActor
 public final class VideoDisplayBroadcaster {
     private let decoder = H264SampleBufferDecoder()
-    private let layers = NSHashTable<AVSampleBufferDisplayLayer>.weakObjects()
-    private var latestConfigPacket: VideoFramePacket?
-    private var latestKeyframePacket: VideoFramePacket?
+    private let decodeQueue = DispatchQueue(label: "local.conduit.h264.decode")
+    private let layers = NSHashTable<CALayer>.weakObjects()
+    private var generation: UInt64 = 0
+    public private(set) var latestImage: CGImage?
 
     public init() {}
 
-    public func registerLayer(_ layer: AVSampleBufferDisplayLayer) {
-        layer.videoGravity = .resizeAspect
+    public func registerLayer(_ layer: CALayer) {
+        layer.contentsGravity = .resizeAspect
         if !layers.contains(layer) {
             layers.add(layer)
         }
-        replayLatestFrame(into: layer)
+        if let img = latestImage {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.contents = img
+            CATransaction.commit()
+        }
     }
 
-    public func unregisterLayer(_ layer: AVSampleBufferDisplayLayer) {
+    public func unregisterLayer(_ layer: CALayer) {
         layers.remove(layer)
-        layer.flushAndRemoveImage()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.contents = nil
+        CATransaction.commit()
     }
 
     public func reset() {
-        latestConfigPacket = nil
-        latestKeyframePacket = nil
-        decoder.reset()
-        for layer in layers.allObjects {
-            layer.flushAndRemoveImage()
+        generation &+= 1
+        latestImage = nil
+        decodeQueue.async { [decoder] in
+            decoder.reset()
         }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for layer in layers.allObjects {
+            layer.contents = nil
+        }
+        CATransaction.commit()
+    }
+
+    public func snapshotPNGData() -> Data? {
+        guard let cg = latestImage else { return nil }
+        let rep = NSBitmapImageRep(cgImage: cg)
+        return rep.representation(using: .png, properties: [:])
     }
 
     public func enqueuePacket(
@@ -213,47 +304,31 @@ public final class VideoDisplayBroadcaster {
         onFormatChanged: ((CGSize) -> Void)? = nil,
         onFrameDecoded: (() -> Void)? = nil
     ) {
-        let nals = H264SampleBufferDecoder.splitAnnexBNALUnits(packet.annexBData)
-        let hasConfigNal = (packet.flags & VideoFramePacket.flagConfig) != 0 ||
-            nals.contains { (($0.first ?? 0) & 0x1F) == 7 || (($0.first ?? 0) & 0x1F) == 8 }
-        let hasKeyframeNal = (packet.flags & VideoFramePacket.flagKeyframe) != 0 ||
-            nals.contains { (($0.first ?? 0) & 0x1F) == 5 }
-
-        if hasConfigNal {
-            latestConfigPacket = packet
-        }
-        if hasKeyframeNal {
-            latestKeyframePacket = packet
-        }
-
-        decoder.processPacket(
-            packet,
-            onFormatChanged: onFormatChanged,
-            onSampleBuffer: { [weak self] sbuf in
-                guard let self else { return }
-                onFrameDecoded?()
-                for layer in self.layers.allObjects {
-                    if layer.status == .failed {
-                        layer.flush()
+        let dec = decoder
+        let gen = generation
+        decodeQueue.async { [weak self] in
+            dec.decodePacketToImage(
+                packet,
+                onFormatChanged: { newSize in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == gen else { return }
+                        onFormatChanged?(newSize)
                     }
-                    layer.enqueue(sbuf)
+                },
+                onDecodedImage: { cgImage in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.generation == gen else { return }
+                        self.latestImage = cgImage
+                        CATransaction.begin()
+                        CATransaction.setDisableActions(true)
+                        for layer in self.layers.allObjects {
+                            layer.contents = cgImage
+                        }
+                        CATransaction.commit()
+                        onFrameDecoded?()
+                    }
                 }
-            }
-        )
-    }
-
-    private func replayLatestFrame(into layer: AVSampleBufferDisplayLayer) {
-        guard latestConfigPacket != nil || latestKeyframePacket != nil else { return }
-        let tempDecoder = H264SampleBufferDecoder()
-        if let cfg = latestConfigPacket {
-            tempDecoder.processPacket(cfg) { sbuf in
-                layer.enqueue(sbuf)
-            }
-        }
-        if let key = latestKeyframePacket, key != latestConfigPacket {
-            tempDecoder.processPacket(key) { sbuf in
-                layer.enqueue(sbuf)
-            }
+            )
         }
     }
 }

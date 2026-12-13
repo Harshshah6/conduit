@@ -68,6 +68,7 @@ object ConduitMessageType {
     const val CAMERA_START_REQ = "camera.start_req"
     const val CAMERA_START_RESP = "camera.start_resp"
     const val CAMERA_SWITCH_LENS = "camera.switch_lens"
+    const val CAMERA_CONTROL = "camera.control"
     const val CAMERA_STOP = "camera.stop"
 }
 
@@ -633,7 +634,22 @@ data class CameraStartRespPayload(
     val streamId: UInt = 3u,
     val width: Int = 0,
     val height: Int = 0,
+    val hasTorch: Boolean = false,
+    val torchEnabled: Boolean = false,
+    val maxZoom: Double = 1.0,
+    val zoomRatio: Double = 1.0,
+    val minExposure: Int = 0,
+    val maxExposure: Int = 0,
+    val exposureCompensation: Int = 0,
     val message: String? = null
+)
+
+@Serializable
+data class CameraControlPayload(
+    val torchEnabled: Boolean? = null,
+    val zoomRatio: Double? = null,
+    val exposureCompensation: Int? = null,
+    val triggerAutoFocus: Boolean? = null
 )
 
 @Serializable

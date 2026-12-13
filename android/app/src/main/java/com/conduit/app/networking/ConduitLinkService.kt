@@ -19,7 +19,7 @@ import android.os.StatFs
 import androidx.core.app.NotificationCompat
 import com.conduit.app.MainActivity
 import com.conduit.app.calls.AndroidCallManager
-import com.conduit.app.camera.AndroidCameraStreamManager
+import com.conduit.app.camera.CameraStreamController
 import com.conduit.app.clipboard.AndroidClipboardManager
 import com.conduit.app.clipboard.ClipboardTrampolineActivity
 import com.conduit.app.files.AndroidFileTransferManager
@@ -34,6 +34,7 @@ import com.conduit.app.security.LocalDeviceIdentity
 import com.conduit.app.security.TrustedMacStore
 import com.conduit.app.security.X509CertificateGenerator
 import com.conduit.core.protocol.CallActionPayload
+import com.conduit.core.protocol.CameraControlPayload
 import com.conduit.core.protocol.CameraStartReqPayload
 import com.conduit.core.protocol.CameraSwitchLensPayload
 import com.conduit.core.protocol.ClipboardSyncPayload
@@ -80,6 +81,7 @@ import kotlinx.coroutines.launch
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
+import java.util.concurrent.Executors
 import java.net.Socket
 import java.security.Principal
 import java.security.PrivateKey
@@ -217,8 +219,6 @@ class ConduitLinkService : Service() {
         private set
     lateinit var callManager: AndroidCallManager
         private set
-    lateinit var cameraStreamManager: AndroidCameraStreamManager
-        private set
 
     private var outgoingSeq: UInt = 1u
 
@@ -228,6 +228,9 @@ class ConduitLinkService : Service() {
     private var tlsServerSocket: SSLServerSocket? = null
     private var activeCloseable: AutoCloseable? = null
     private val writeLock = Any()
+    private val frameWriteExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "ConduitFrameWriter").apply { isDaemon = true }
+    }
     @Volatile
     private var activeOutputStream: OutputStream? = null
 
@@ -253,11 +256,10 @@ class ConduitLinkService : Service() {
         callManager = AndroidCallManager(applicationContext) { state ->
             sendPhaseEnvelope(ConduitMessageType.CALLS_STATE, state, streamId = 1u)
         }
-        cameraStreamManager = AndroidCameraStreamManager(
-            context = applicationContext,
-            onFrame = { frame -> sendFrameSafe(frame) },
-            onStartResponse = { resp -> sendPhaseEnvelope(ConduitMessageType.CAMERA_START_RESP, resp, streamId = 0u) }
-        )
+        CameraStreamController.frameSink = { frame -> sendFrameSafe(frame) }
+        CameraStreamController.startResponseSink = { resp ->
+            sendPhaseEnvelope(ConduitMessageType.CAMERA_START_RESP, resp, streamId = 0u)
+        }
         ScreenMirrorController.frameSink = { frame -> sendFrameSafe(frame) }
         ScreenMirrorController.startResponseSink = { resp ->
             sendPhaseEnvelope(ConduitMessageType.MIRROR_START_RESP, resp, streamId = 0u)
@@ -324,7 +326,9 @@ class ConduitLinkService : Service() {
         ScreenMirrorController.frameSink = null
         ScreenMirrorController.startResponseSink = null
         ScreenMirrorController.stopMirroring(applicationContext)
-        cameraStreamManager.stop()
+        CameraStreamController.frameSink = null
+        CameraStreamController.startResponseSink = null
+        CameraStreamController.stop(applicationContext)
         mediaSessionManager.stopObserving()
         callManager.stopObserving()
         runCatching { registrationListener?.let { nsdManager?.unregisterService(it) } }
@@ -332,17 +336,21 @@ class ConduitLinkService : Service() {
         runCatching { tlsServerSocket?.close() }
         runCatching { activeCloseable?.close() }
         ConduitLinkStateHolder.updateLinkState(AndroidLinkState.Disconnected)
+        frameWriteExecutor.shutdownNow()
         serviceScope.cancel()
     }
 
     private fun sendFrameSafe(frame: ConduitFrame) {
         val bytes = frame.encode()
-        serviceScope.launch {
-            synchronized(writeLock) {
-                val out = activeOutputStream ?: return@synchronized
-                runCatching {
-                    out.write(bytes)
-                    out.flush()
+        if (frameWriteExecutor.isShutdown) return
+        runCatching {
+            frameWriteExecutor.execute {
+                synchronized(writeLock) {
+                    val out = activeOutputStream ?: return@synchronized
+                    runCatching {
+                        out.write(bytes)
+                        out.flush()
+                    }
                 }
             }
         }
@@ -530,7 +538,7 @@ class ConduitLinkService : Service() {
             "contacts" to smsManager.hasContactsPermission(),
             "phoneState" to callManager.hasPhoneStatePermission(),
             "answerCalls" to callManager.hasAnswerPermission(),
-            "camera" to cameraStreamManager.hasCameraPermission()
+            "camera" to CameraStreamController.hasCameraPermission(applicationContext)
         )
         val hello = SessionHelloPayload(
             deviceId = identity.deviceId,
@@ -763,14 +771,18 @@ class ConduitLinkService : Service() {
                                 }
                                 ConduitMessageType.CAMERA_START_REQ -> {
                                     val req = ConduitCodec.decodePayload<CameraStartReqPayload>(header)
-                                    cameraStreamManager.start(req)
+                                    CameraStreamController.requestStart(applicationContext, req)
                                 }
                                 ConduitMessageType.CAMERA_SWITCH_LENS -> {
                                     val req = ConduitCodec.decodePayload<CameraSwitchLensPayload>(header)
-                                    cameraStreamManager.switchLens(req.lens)
+                                    CameraStreamController.switchLens(applicationContext, req.lens)
+                                }
+                                ConduitMessageType.CAMERA_CONTROL -> {
+                                    val ctrl = ConduitCodec.decodePayload<CameraControlPayload>(header)
+                                    CameraStreamController.applyControl(ctrl)
                                 }
                                 ConduitMessageType.CAMERA_STOP -> {
-                                    cameraStreamManager.stop()
+                                    CameraStreamController.stop(applicationContext)
                                 }
                             }
                         }
@@ -787,7 +799,7 @@ class ConduitLinkService : Service() {
             if (activeOutputStream === output) {
                 activeOutputStream = null
                 ScreenMirrorController.stopMirroring(applicationContext)
-                cameraStreamManager.stop()
+                CameraStreamController.stop(applicationContext)
             }
             runCatching { closeable.close() }
             if (ConduitLinkStateHolder.linkState.value is AndroidLinkState.Connected) {

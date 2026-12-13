@@ -1,24 +1,29 @@
 import AppKit
-import AVFoundation
 import ConduitCore
 import SwiftUI
 
-/// Hosts a dedicated per-view `AVSampleBufferDisplayLayer` registered with a shared
-/// `VideoDisplayBroadcaster`, supporting simultaneous inline & pop-out windows plus pointer input.
+/// Hosts a dedicated GPU `CALayer` subscribed to a `VideoDisplayBroadcaster`,
+/// supporting simultaneous inline & pop-out windows, rotation/flip transforms, and pointer input.
 public struct SampleBufferVideoView: NSViewRepresentable {
     public let broadcaster: VideoDisplayBroadcaster
     public let videoSize: CGSize
+    public var rotationDegrees: Int = 0
+    public var isMirrored: Bool = false
     public var onTapNormalized: ((CGFloat, CGFloat) -> Void)?
     public var onSwipeNormalized: ((CGFloat, CGFloat, CGFloat, CGFloat) -> Void)?
 
     public init(
         broadcaster: VideoDisplayBroadcaster,
         videoSize: CGSize,
+        rotationDegrees: Int = 0,
+        isMirrored: Bool = false,
         onTapNormalized: ((CGFloat, CGFloat) -> Void)? = nil,
         onSwipeNormalized: ((CGFloat, CGFloat, CGFloat, CGFloat) -> Void)? = nil
     ) {
         self.broadcaster = broadcaster
         self.videoSize = videoSize
+        self.rotationDegrees = rotationDegrees
+        self.isMirrored = isMirrored
         self.onTapNormalized = onTapNormalized
         self.onSwipeNormalized = onSwipeNormalized
     }
@@ -26,6 +31,8 @@ public struct SampleBufferVideoView: NSViewRepresentable {
     public func makeNSView(context: Context) -> VideoContainerNSView {
         let view = VideoContainerNSView(broadcaster: broadcaster)
         view.videoSize = videoSize
+        view.rotationDegrees = rotationDegrees
+        view.isMirrored = isMirrored
         view.onTapNormalized = onTapNormalized
         view.onSwipeNormalized = onSwipeNormalized
         return view
@@ -34,8 +41,11 @@ public struct SampleBufferVideoView: NSViewRepresentable {
     public func updateNSView(_ nsView: VideoContainerNSView, context: Context) {
         nsView.updateBroadcaster(broadcaster)
         nsView.videoSize = videoSize
+        nsView.rotationDegrees = rotationDegrees
+        nsView.isMirrored = isMirrored
         nsView.onTapNormalized = onTapNormalized
         nsView.onSwipeNormalized = onSwipeNormalized
+        nsView.layoutDisplayLayer()
     }
 
     public static func dismantleNSView(_ nsView: VideoContainerNSView, coordinator: ()) {
@@ -44,23 +54,36 @@ public struct SampleBufferVideoView: NSViewRepresentable {
 }
 
 public final class VideoContainerNSView: NSView {
-    private let ownDisplayLayer = AVSampleBufferDisplayLayer()
+    private let videoLayer = CALayer()
     private weak var broadcaster: VideoDisplayBroadcaster?
     var videoSize: CGSize = CGSize(width: 720, height: 1280)
+    var rotationDegrees: Int = 0
+    var isMirrored: Bool = false
     var onTapNormalized: ((CGFloat, CGFloat) -> Void)?
     var onSwipeNormalized: ((CGFloat, CGFloat, CGFloat, CGFloat) -> Void)?
 
     private var dragStartPoint: NSPoint?
+    private var lastLayoutBounds: CGRect = .null
+    private var lastLayoutRotation: Int = -1
+    private var lastLayoutMirrored: Bool = false
 
     init(broadcaster: VideoDisplayBroadcaster) {
         self.broadcaster = broadcaster
         super.init(frame: .zero)
         wantsLayer = true
+        layerContentsRedrawPolicy = .never
         layer?.backgroundColor = NSColor.black.cgColor
-        ownDisplayLayer.videoGravity = .resizeAspect
-        layer?.addSublayer(ownDisplayLayer)
-        broadcaster.registerLayer(ownDisplayLayer)
-        layoutDisplayLayer()
+        videoLayer.contentsGravity = .resizeAspect
+        videoLayer.isOpaque = true
+        layer?.addSublayer(videoLayer)
+        broadcaster.registerLayer(videoLayer)
+        layoutDisplayLayer(force: true)
+    }
+
+    public override func makeBackingLayer() -> CALayer {
+        let root = CALayer()
+        root.backgroundColor = NSColor.black.cgColor
+        return root
     }
 
     @available(*, unavailable)
@@ -70,15 +93,14 @@ public final class VideoContainerNSView: NSView {
 
     func updateBroadcaster(_ next: VideoDisplayBroadcaster) {
         if broadcaster !== next {
-            broadcaster?.unregisterLayer(ownDisplayLayer)
+            broadcaster?.unregisterLayer(videoLayer)
             broadcaster = next
-            next.registerLayer(ownDisplayLayer)
+            next.registerLayer(videoLayer)
         }
-        layoutDisplayLayer()
     }
 
     func detachFromBroadcaster() {
-        broadcaster?.unregisterLayer(ownDisplayLayer)
+        broadcaster?.unregisterLayer(videoLayer)
         broadcaster = nil
     }
 
@@ -87,10 +109,39 @@ public final class VideoContainerNSView: NSView {
         layoutDisplayLayer()
     }
 
-    private func layoutDisplayLayer() {
+    func layoutDisplayLayer(force: Bool = false) {
+        let rotatedQuarter = ((rotationDegrees % 360) + 360) % 360
+        if !force,
+           lastLayoutBounds == bounds,
+           lastLayoutRotation == rotatedQuarter,
+           lastLayoutMirrored == isMirrored {
+            return
+        }
+        lastLayoutBounds = bounds
+        lastLayoutRotation = rotatedQuarter
+        lastLayoutMirrored = isMirrored
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        ownDisplayLayer.frame = bounds
+
+        let swapAxes = rotatedQuarter == 90 || rotatedQuarter == 270
+        let layerBounds = swapAxes
+            ? CGRect(x: 0, y: 0, width: bounds.height, height: bounds.width)
+            : bounds
+
+        videoLayer.transform = CATransform3DIdentity
+        videoLayer.bounds = layerBounds
+        videoLayer.position = CGPoint(x: bounds.midX, y: bounds.midY)
+
+        var t = CATransform3DIdentity
+        if rotatedQuarter != 0 {
+            let radians = -CGFloat(rotatedQuarter) * .pi / 180.0
+            t = CATransform3DRotate(t, radians, 0, 0, 1)
+        }
+        if isMirrored {
+            t = CATransform3DScale(t, -1, 1, 1)
+        }
+        videoLayer.transform = t
         CATransaction.commit()
     }
 

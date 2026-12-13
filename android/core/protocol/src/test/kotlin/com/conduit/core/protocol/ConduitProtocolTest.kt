@@ -188,5 +188,32 @@ class ConduitProtocolTest {
         )
         val cFrame = ConduitCodec.encodeFrame(ConduitEnvelope(type = ConduitMessageType.CALLS_STATE, payload = call))
         assertEquals(call, ConduitCodec.decodePayload<CallStatePayload>(ConduitCodec.decodeHeader(cFrame.payload)))
+
+        val camStart = CameraStartRespPayload(
+            started = true,
+            lens = CameraLens.BACK,
+            streamId = 3u,
+            width = 1920,
+            height = 1080,
+            hasTorch = true,
+            torchEnabled = false,
+            maxZoom = 8.0,
+            zoomRatio = 1.0,
+            minExposure = -12,
+            maxExposure = 12,
+            exposureCompensation = 0,
+            message = "Streaming"
+        )
+        val csFrame = ConduitCodec.encodeFrame(ConduitEnvelope(type = ConduitMessageType.CAMERA_START_RESP, payload = camStart))
+        assertEquals(camStart, ConduitCodec.decodePayload<CameraStartRespPayload>(ConduitCodec.decodeHeader(csFrame.payload)))
+
+        val camControl = CameraControlPayload(
+            torchEnabled = true,
+            zoomRatio = 2.25,
+            exposureCompensation = 4,
+            triggerAutoFocus = true
+        )
+        val ccFrame = ConduitCodec.encodeFrame(ConduitEnvelope(type = ConduitMessageType.CAMERA_CONTROL, payload = camControl))
+        assertEquals(camControl, ConduitCodec.decodePayload<CameraControlPayload>(ConduitCodec.decodeHeader(ccFrame.payload)))
     }
 }

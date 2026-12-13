@@ -383,4 +383,73 @@ final class ConduitCoreTests: XCTestCase {
         mgr.clearActivityLog()
         XCTAssertTrue(mgr.activityLog.isEmpty)
     }
+
+    @MainActor
+    func testCameraControlPayloadAndSyncManagerState() throws {
+        let req = CameraControlPayload(
+            torchEnabled: true,
+            zoomRatio: 2.5,
+            exposureCompensation: -3,
+            triggerAutoFocus: true
+        )
+        let reqFrame = try ConduitCodec.encodeFrame(ConduitEnvelope(type: ConduitMessageType.cameraControl, payload: req))
+        let decodedReq = try ConduitCodec.decodeEnvelope(CameraControlPayload.self, from: reqFrame.payload)
+        XCTAssertEqual(decodedReq.payload, req)
+
+        let resp = CameraStartRespPayload(
+            started: true,
+            lens: .back,
+            streamId: 3,
+            width: 1920,
+            height: 1080,
+            hasTorch: true,
+            torchEnabled: false,
+            maxZoom: 8.0,
+            zoomRatio: 1.0,
+            minExposure: -12,
+            maxExposure: 12,
+            exposureCompensation: 0,
+            message: "Streaming"
+        )
+        let respFrame = try ConduitCodec.encodeFrame(ConduitEnvelope(type: ConduitMessageType.cameraStartResp, payload: resp))
+        let decodedResp = try ConduitCodec.decodeEnvelope(CameraStartRespPayload.self, from: respFrame.payload)
+        XCTAssertEqual(decodedResp.payload, resp)
+
+        let camMgr = CameraSyncManager()
+        camMgr.handleStartResponse(resp)
+        XCTAssertTrue(camMgr.isStreaming)
+        XCTAssertTrue(camMgr.hasTorch)
+        XCTAssertEqual(camMgr.videoSize, CGSize(width: 1920, height: 1080))
+        XCTAssertEqual(camMgr.maxZoom, 8.0)
+
+        camMgr.setTorch(true)
+        XCTAssertTrue(camMgr.torchEnabled)
+        camMgr.setZoom(12.0)
+        XCTAssertEqual(camMgr.zoomRatio, 8.0)
+        camMgr.setZoom(0.2)
+        XCTAssertEqual(camMgr.zoomRatio, 1.0)
+        camMgr.setExposure(20)
+        XCTAssertEqual(camMgr.exposureCompensation, 12)
+        camMgr.setExposure(-20)
+        XCTAssertEqual(camMgr.exposureCompensation, -12)
+
+        camMgr.rotate90()
+        camMgr.rotate90()
+        XCTAssertEqual(camMgr.rotationDegrees, 180)
+        camMgr.toggleMirrorFlip()
+        XCTAssertTrue(camMgr.isMirrored)
+
+        let layer = CALayer()
+        camMgr.broadcaster.registerLayer(layer)
+        XCTAssertNil(camMgr.broadcaster.latestImage)
+        XCTAssertNil(camMgr.broadcaster.snapshotPNGData())
+        camMgr.broadcaster.unregisterLayer(layer)
+
+        camMgr.handleSessionEnded()
+        XCTAssertFalse(camMgr.isStreaming)
+        XCTAssertFalse(camMgr.hasTorch)
+        XCTAssertFalse(camMgr.torchEnabled)
+        XCTAssertEqual(camMgr.zoomRatio, 1.0)
+        XCTAssertEqual(camMgr.exposureCompensation, 0)
+    }
 }

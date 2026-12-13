@@ -67,6 +67,13 @@
             android:noHistory="true"
             android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
+        <activity
+            android:name=".camera.CameraLaunchActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+
         <service
             android:name=".networking.ConduitLinkService"
             android:exported="false"
@@ -76,6 +83,11 @@
             android:name=".mirror.ConduitMediaProjectionService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <service
+            android:name=".camera.ConduitCameraService"
+            android:exported="false"
+            android:foregroundServiceType="camera" />
 
         <service
             android:name=".clipboard.ConduitClipboardTileService"

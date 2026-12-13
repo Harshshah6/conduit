@@ -2,6 +2,7 @@ package com.conduit.app
 
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
@@ -14,6 +15,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -28,6 +30,7 @@ import com.google.zxing.PlanarYUVLuminanceSource
 import com.google.zxing.common.GlobalHistogramBinarizer
 import com.google.zxing.common.HybridBinarizer
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun QRScannerPreview(
@@ -38,9 +41,16 @@ fun QRScannerPreview(
     val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { Executors.newSingleThreadExecutor() }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val disposed = remember { AtomicBoolean(false) }
+    val boundProvider = remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     DisposableEffect(Unit) {
-        onDispose { executor.shutdown() }
+        onDispose {
+            disposed.set(true)
+            runCatching { boundProvider.value?.unbindAll() }
+            boundProvider.value = null
+            executor.shutdownNow()
+        }
     }
 
     Box(modifier = modifier) {
@@ -50,7 +60,13 @@ fun QRScannerPreview(
                 val previewView = PreviewView(ctx)
                 val providerFuture = ProcessCameraProvider.getInstance(ctx)
                 providerFuture.addListener({
-                    val provider = providerFuture.get()
+                    if (disposed.get()) return@addListener
+                    val provider = runCatching { providerFuture.get() }.getOrNull() ?: return@addListener
+                    if (disposed.get()) {
+                        runCatching { provider.unbindAll() }
+                        return@addListener
+                    }
+                    boundProvider.value = provider
                     val preview = Preview.Builder().build().apply {
                         surfaceProvider = previewView.surfaceProvider
                     }
@@ -81,6 +97,8 @@ fun QRScannerPreview(
                             preview,
                             analyzer
                         )
+                    }.onFailure { err ->
+                        Log.w("ConduitQR", "Failed binding QR camera: ${err.message}")
                     }
                 }, ContextCompat.getMainExecutor(ctx))
                 previewView

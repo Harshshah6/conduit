@@ -74,6 +74,11 @@ public struct MirroringView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
             } else {
+                if mirrorManager.awaitingConsent {
+                    Button("Cancel") {
+                        mirrorManager.stopMirroring()
+                    }
+                }
                 Button {
                     mirrorManager.startMirroring()
                 } label: {
@@ -186,11 +191,12 @@ public struct MirroringView: View {
             onTapNormalized: { nx, ny in mirrorManager.sendNormalizedTap(nx: nx, ny: ny) },
             onSwipeNormalized: { x1, y1, x2, y2 in mirrorManager.sendNormalizedSwipe(nx1: x1, ny1: y1, nx2: x2, ny2: y2) }
         )
-        .frame(minWidth: 360, minHeight: 640)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color.black)
 
         let host = NSHostingController(rootView: content)
         let win = NSWindow(contentViewController: host)
+        win.isReleasedWhenClosed = false
         win.title = "Conduit Screen Mirror"
         win.setContentSize(NSSize(width: 440, height: 820))
         win.collectionBehavior = [.fullScreenPrimary]

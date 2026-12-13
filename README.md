@@ -17,6 +17,18 @@ Transfer files, sync your clipboard, mirror notifications & inline replies, brow
 
 ---
 
+## Demo Preview
+
+<div align="center">
+
+<img src="docs/assets/conduit-demo.gif" alt="Conduit Demo — Pairing, File Transfers, Screen Mirroring, Camera & Quick Ring" width="100%" />
+
+[Download Full HD 1080p Promo Video (MP4)](docs/assets/conduit-demo.mp4)
+
+</div>
+
+---
+
 ## What You Can Do With Conduit
 
 - **Fast Two-Way File Transfers:** Send photos, videos, documents, or entire folders between Mac and Android—or drag files directly from Finder into Conduit and out of Conduit back into Finder.

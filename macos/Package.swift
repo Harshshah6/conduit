@@ -31,7 +31,8 @@ let package = Package(
                 "Tests",
                 "Package.swift",
                 "scripts",
-                "CameraExtension"
+                "CameraExtension",
+                "Resources"
             ],
             sources: [
                 "App",

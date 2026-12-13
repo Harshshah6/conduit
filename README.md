@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/conduit-banner.png" alt="Conduit — Android to macOS Local-First Bridge" width="100%" />
+<!-- <img src="docs/assets/conduit-banner.png" alt="Conduit — Android to macOS Local-First Bridge" width="100%" /> -->
 
 # Conduit
 
@@ -19,11 +19,9 @@ Transfer files, sync your clipboard, mirror notifications & inline replies, brow
 
 ## Demo Preview
 
-<div align="center">
+<div>
 
 <img src="docs/assets/conduit-demo.gif" alt="Conduit Demo — Pairing, File Transfers, Screen Mirroring, Camera & Quick Ring" width="100%" />
-
-[Download Full HD 1080p Promo Video (MP4)](docs/assets/conduit-demo.mp4)
 
 </div>
 
@@ -91,17 +89,6 @@ Open the **Settings** tab (and **Alerts** tab) inside the Android app to enable 
   2. Open **System Settings → Notifications → Conduit** and verify **Allow Notifications** is turned **On** and alert style is set to **Banners** or **Alerts**.
 - **Using USB instead of Wi-Fi:** Connect your phone with a USB cable. Basic ADB-tunneled connections work automatically when **USB Debugging** is turned on in Android Developer Options; Wi-Fi works with zero Developer Options setup.
 
----
-
-## Roadmap
-
-- [x] **Phase 0 — Architecture & Protocol Design**
-- [x] **Phase 1 — Pairing, Wi-Fi Discovery, USB/ADB & Encrypted Link**
-- [x] **Phase 2 — Two-Way File Transfers, Finder Drag-and-Drop & Universal Clipboard**
-- [x] **Phase 3 — Notification Mirroring, Photo Gallery & SMS Integration**
-- [x] **Phase 4 — Screen Mirroring, Remote Mouse/Keyboard Control, Media & Call Controls, Camera Preview**
-- [x] **Phase 5 — Floating Quick Ring Launcher, Menu Bar Controls & Performance Polish**
-- [ ] **Phase 6 — Signed & Notarized Release Builds & Auto-Updates**
 
 ---
 
